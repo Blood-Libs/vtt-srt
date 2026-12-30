@@ -1,0 +1,9 @@
+/// Pure Blood W3C WebVTT, SubRip (.srt), and SubStation Alpha (.ass/.ssa v4+) subtitle engine,
+/// cross-converter, validator, and timeline operations.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "vtt_srt"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

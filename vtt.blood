@@ -1,0 +1,1304 @@
+/// W3C WebVTT (Web Video Text Tracks Format) parser and canonical writer.
+/// Implements `WEBVTT` header validation (optional UTF-8 BOM, title, and metadata lines),
+/// `STYLE`, `REGION`, and `NOTE` blocks, optional cue IDs, all six W3C cue settings
+/// (`vertical`, `line`, `position`, `size`, `align`, `region`), full cue text markup
+/// (`<b>`, `<i>`, `<u>`, `<s>`, `<c.cls>`, `<v Speaker>`, `<lang>`, `<ruby>`, `<rt>`,
+/// inline karaoke timestamps `<HH:MM:SS.mmm>`), and HTML/WebVTT entities.
+namespace vtt_srt
+
+/// Options controlling W3C WebVTT parsing strictness.
+@derive(Copy, Eq, Show)
+pub struct VttParseOptions {
+    /// When `true`, enforces strict W3C constraints (`STYLE`/`REGION` only before cues,
+    /// rejects invalid cue settings, malformed blocks, and `end < start` timings).
+    pub strict: bool,
+}
+
+/// Construct default lenient WebVTT parse options.
+pub fn VttParseOptions.default_opts() -> VttParseOptions {
+    VttParseOptions { strict: false }
+}
+
+/// Construct strict W3C WebVTT parse options.
+pub fn VttParseOptions.strict_opts() -> VttParseOptions {
+    VttParseOptions { strict: true }
+}
+
+// --- Iterative Stack-Based WebVTT Cue Text Parser ---
+
+priv enum VttTagKind {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Class { classes: Vec<str> },
+    Voice { speaker: str, classes: Vec<str> },
+    Lang { lang: str, classes: Vec<str> },
+    Ruby,
+    RubyText,
+}
+
+priv struct VttOpenFrame {
+    kind: VttTagKind,
+    children: Vec<TextSpan>,
+}
+
+priv fn vtt_tag_matches_close(kind: VttTagKind, close_name: [u8]) -> bool {
+    match kind {
+        .Bold => ascii_eq_ignore_case(close_name, "b"),
+        .Italic => ascii_eq_ignore_case(close_name, "i"),
+        .Underline => ascii_eq_ignore_case(close_name, "u"),
+        .Strike => ascii_eq_ignore_case(close_name, "s"),
+        .Class { .. } => ascii_eq_ignore_case(close_name, "c"),
+        .Voice { .. } => ascii_eq_ignore_case(close_name, "v"),
+        .Lang { .. } => ascii_eq_ignore_case(close_name, "lang"),
+        .Ruby => ascii_eq_ignore_case(close_name, "ruby"),
+        .RubyText => ascii_eq_ignore_case(close_name, "rt"),
+    }
+}
+
+priv fn vtt_close_frame_to_span(move frame: VttOpenFrame) -> TextSpan {
+    let VttOpenFrame { kind, children } = move frame
+    match move kind {
+        .Bold => .Bold(move children),
+        .Italic => .Italic(move children),
+        .Underline => .Underline(move children),
+        .Strike => .Strike(move children),
+        .Class { classes } => .Class { classes: move classes, children: move children },
+        .Voice { speaker, classes } => .Voice { speaker: move speaker, classes: move classes, children: move children },
+        .Lang { lang, classes } => .Lang { lang: move lang, classes: move classes, children: move children },
+        .Ruby => .Ruby(move children),
+        .RubyText => .RubyText(move children),
+    }
+}
+
+priv fn push_span_into_stack(mut root: Vec<TextSpan>, mut frames: Vec<VttOpenFrame>, move sp: TextSpan) {
+    let flen: u64 = frames.len()
+    if flen == 0u64 {
+        root.push(move sp)
+    } else {
+        frames[flen - 1u64].children.push(move sp)
+    }
+}
+
+priv fn flush_text_into_stack(mut text_buf: std.bytes.Bytes, mut root: Vec<TextSpan>, mut frames: Vec<VttOpenFrame>) {
+    if text_buf.is_empty() { return }
+    let s: str = text_buf.to_str() ?? ""
+    text_buf.clear()
+    if !s.is_empty() {
+        push_span_into_stack(mut root, mut frames, move TextSpan.Text(move s))
+    }
+}
+
+/// Decode a WebVTT/HTML character entity starting at `bytes[amp_pos] == '&'`.
+/// Returns `.Some((next_pos, utf8_bytes_written))` after appending to `out`, or `.None` if unrecognized.
+priv fn decode_html_entity(bytes: [u8], amp_pos: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n: u64 = bytes.len()
+    let max_scan: u64 = std.num.min<u64>(n, amp_pos + 16u64)
+    let semi: Option<u64> = .None
+    for i in (amp_pos + 1u64)..max_scan {
+        let b: u8 = bytes[i]
+        if b == 59u8 {
+            semi = .Some(i)
+            break
+        }
+        if b == 38u8 || b == 60u8 || b == 32u8 || b == 10u8 {
+            break
+        }
+    }
+    let .Some(semi_pos) = semi else { return .None }
+    let name: [u8] = bytes[(amp_pos + 1u64)..semi_pos]
+    if name.len() == 0u64 { return .None }
+
+    if bytes_eq(name, "amp") {
+        out.push_byte(38u8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "lt") {
+        out.push_byte(60u8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "gt") {
+        out.push_byte(62u8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "nbsp") {
+        // U+00A0 NO-BREAK SPACE
+        out.push_byte(0xC2u8)
+        out.push_byte(0xA0u8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "lrm") {
+        // U+200E LEFT-TO-RIGHT MARK
+        out.push_byte(0xE2u8)
+        out.push_byte(0x80u8)
+        out.push_byte(0x8Eu8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "rlm") {
+        // U+200F RIGHT-TO-LEFT MARK
+        out.push_byte(0xE2u8)
+        out.push_byte(0x80u8)
+        out.push_byte(0x8Fu8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "quot") {
+        out.push_byte(34u8)
+        return .Some(semi_pos + 1u64)
+    }
+    if bytes_eq(name, "apos") {
+        out.push_byte(39u8)
+        return .Some(semi_pos + 1u64)
+    }
+
+    // Numeric character references: &#NNN; or &#xHHH;
+    if name[0u64] == 35u8 && name.len() >= 2u64 {
+        let is_hex: bool = name[1u64] == 120u8 || name[1u64] == 88u8
+        let start_d: u64 = if is_hex { 2u64 } else { 1u64 }
+        if start_d >= name.len() { return .None }
+        let cp: u64 = 0u64
+        for j in start_d..name.len() {
+            let ch: u8 = name[j]
+            let d: u64 = if is_hex {
+                if ch >= 48u8 && ch <= 57u8 {
+                    (ch - 48u8).to_u64()
+                } else if ch >= 65u8 && ch <= 70u8 {
+                    (ch - 55u8).to_u64()
+                } else if ch >= 97u8 && ch <= 102u8 {
+                    (ch - 87u8).to_u64()
+                } else {
+                    return .None
+                }
+            } else {
+                if ch >= 48u8 && ch <= 57u8 {
+                    (ch - 48u8).to_u64()
+                } else {
+                    return .None
+                }
+            }
+            let base: u64 = if is_hex { 16u64 } else { 10u64 }
+            cp = cp * base + d
+            if cp > 0x10_FFFFu64 { return .None }
+        }
+        if cp == 0u64 || (cp >= 0xD800u64 && cp <= 0xDFFFu64) {
+            // Replace NUL or UTF-16 surrogates with U+FFFD
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            return .Some(semi_pos + 1u64)
+        }
+        let s: str = std.text.from_scalar(cp.to_u32())
+        out.push_str(s)
+        return .Some(semi_pos + 1u64)
+    }
+
+    .None
+}
+
+/// Decode WebVTT entities inside a short annotation string (such as `<v Alice &amp; Bob>`).
+priv fn decode_vtt_entities_str(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 38u8 {
+            if decode_html_entity(raw, i, mut out) is .Some(next_i) {
+                i = next_i
+            } else {
+                out.push_byte(38u8)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Split dot-separated class suffixes in a WebVTT tag head (e.g. `"c.red.big"` -> `("c", ["red", "big"])`).
+priv fn split_vtt_tag_head(head: [u8]) -> (str, Vec<str>) {
+    let n: u64 = head.len()
+    let classes: Vec<str> = Vec.new<str>()
+    let first_dot: u64 = n
+    for i in 0u64..n {
+        if head[i] == 46u8 {
+            first_dot = i
+            break
+        }
+    }
+    let tag_name: str = owned_slice_str(head, 0u64, first_dot)
+    if first_dot < n {
+        let pos: u64 = first_dot + 1u64
+        let start: u64 = pos
+        while pos <= n {
+            if pos == n || head[pos] == 46u8 {
+                if pos > start {
+                    classes.push(owned_slice_str(head, start, pos))
+                }
+                start = pos + 1u64
+            }
+            pos += 1u64
+        }
+    }
+    (tag_name, classes)
+}
+
+/// Parse a WebVTT cue text payload into structured `Vec<TextSpan>`.
+/// Implements W3C WebVTT §6.3 cue text tokenization with bounded nesting depth (32).
+pub fn parse_vtt_cue_text(payload: str) -> Vec<TextSpan> {
+    let bytes: [u8] = payload
+    let n: u64 = bytes.len()
+    let root: Vec<TextSpan> = Vec.new<TextSpan>()
+    let frames: Vec<VttOpenFrame> = Vec.new<VttOpenFrame>()
+    let text_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 38u8 {
+            if decode_html_entity(bytes, i, mut text_buf) is .Some(next_i) {
+                i = next_i
+            } else {
+                text_buf.push_byte(38u8)
+                i += 1u64
+            }
+        } else if b == 60u8 {
+            // Find matching '>' without crossing another '<'.
+            let close_gt: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < n {
+                if bytes[j] == 62u8 {
+                    close_gt = .Some(j)
+                    break
+                }
+                if bytes[j] == 60u8 {
+                    break
+                }
+                j += 1u64
+            }
+            let .Some(gt) = close_gt else {
+                text_buf.push_byte(60u8)
+                i += 1u64
+                continue
+            }
+            let inner: [u8] = bytes[(i + 1u64)..gt]
+            if inner.len() == 0u64 {
+                i = gt + 1u64
+                continue
+            }
+
+            // 1. Check inline WebVTT karaoke timestamp `<HH:MM:SS.mmm>` or `<MM:SS.mmm>`.
+            if is_ascii_digit(inner[0u64]) {
+                let ts_res: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp_bytes(inner)
+                if ts_res is .Ok(ts) {
+                    flush_text_into_stack(mut text_buf, mut root, mut frames)
+                    push_span_into_stack(mut root, mut frames, .InlineTimestamp(ts))
+                    i = gt + 1u64
+                    continue
+                }
+            }
+
+            // 2. Check closing tag `</name>`.
+            if inner[0u64] == 47u8 {
+                let cname: [u8] = inner[1u64..inner.len()]
+                let match_idx: Option<u64> = .None
+                let k: u64 = frames.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if frames.get_view(k) is .Some(fr) {
+                        if vtt_tag_matches_close(fr.kind, cname) {
+                            match_idx = .Some(k)
+                            break
+                        }
+                    }
+                }
+                if match_idx is .Some(target) {
+                    flush_text_into_stack(mut text_buf, mut root, mut frames)
+                    while frames.len() > target {
+                        let popped: Result<VttOpenFrame, NotFound> = try frames.pop()
+                        if popped is .Ok(fr) {
+                            let sp: TextSpan = vtt_close_frame_to_span(move fr)
+                            push_span_into_stack(mut root, mut frames, move sp)
+                        }
+                    }
+                }
+                i = gt + 1u64
+                continue
+            }
+
+            // 3. Opening tag: `<name(.cls)*([ \t\n]annotation)?>`.
+            let split_ws: u64 = inner.len()
+            for w in 0u64..inner.len() {
+                let ch: u8 = inner[w]
+                if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 12u8 {
+                    split_ws = w
+                    break
+                }
+            }
+            let head: [u8] = inner[0u64..split_ws]
+            let (tag_name, classes) = split_vtt_tag_head(head)
+            let ann_start: u64 = split_ws
+            while ann_start < inner.len()
+                && (inner[ann_start] == 32u8 || inner[ann_start] == 9u8 || inner[ann_start] == 10u8 || inner[ann_start] == 12u8)
+            {
+                ann_start += 1u64
+            }
+            let annotation: str = if ann_start < inner.len() {
+                decode_vtt_entities_str(inner[ann_start..inner.len()])
+            } else {
+                ""
+            }
+
+            let maybe_kind: Option<VttTagKind> = if ascii_eq_ignore_case(tag_name, "b") {
+                .Some(.Bold)
+            } else if ascii_eq_ignore_case(tag_name, "i") {
+                .Some(.Italic)
+            } else if ascii_eq_ignore_case(tag_name, "u") {
+                .Some(.Underline)
+            } else if ascii_eq_ignore_case(tag_name, "s") {
+                .Some(.Strike)
+            } else if ascii_eq_ignore_case(tag_name, "c") {
+                .Some(.Class { classes: move classes })
+            } else if ascii_eq_ignore_case(tag_name, "v") {
+                .Some(.Voice { speaker: move annotation, classes: move classes })
+            } else if ascii_eq_ignore_case(tag_name, "lang") {
+                .Some(.Lang { lang: move annotation, classes: move classes })
+            } else if ascii_eq_ignore_case(tag_name, "ruby") {
+                .Some(.Ruby)
+            } else if ascii_eq_ignore_case(tag_name, "rt") {
+                .Some(.RubyText)
+            } else {
+                .None
+            }
+
+            if maybe_kind is .Some(kind) {
+                if frames.len() < 32u64 {
+                    flush_text_into_stack(mut text_buf, mut root, mut frames)
+                    frames.push(VttOpenFrame { kind: move kind, children: Vec.new<TextSpan>() })
+                }
+            }
+            i = gt + 1u64
+        } else {
+            text_buf.push_byte(b)
+            i += 1u64
+        }
+    }
+
+    flush_text_into_stack(mut text_buf, mut root, mut frames)
+    while frames.len() > 0u64 {
+        let popped: Result<VttOpenFrame, NotFound> = try frames.pop()
+        if popped is .Ok(fr) {
+            let sp: TextSpan = vtt_close_frame_to_span(move fr)
+            push_span_into_stack(mut root, mut frames, move sp)
+        }
+    }
+
+    root
+}
+
+// --- W3C WebVTT Cue Settings & Region Settings Parsers ---
+
+priv fn parse_anchor_point(bytes: [u8], start: u64, end: u64, line: u64) -> AnchorPoint fails { SubtitleError } {
+    let comma: Option<u64> = .None
+    for i in start..end {
+        if bytes[i] == 44u8 {
+            comma = .Some(i)
+            break
+        }
+    }
+    let .Some(cpos) = comma else {
+        fail .InvalidVttBlock { line }
+    }
+    let x_pct: f64 = parse_percent_range(bytes, start, cpos, line)?
+    let y_pct: f64 = parse_percent_range(bytes, cpos + 1u64, end, line)?
+    AnchorPoint { x_pct, y_pct }
+}
+
+priv fn parse_region_block(bytes: [u8], lines: Vec<LineSpan>, start_idx: u64, end_idx: u64, strict: bool) -> RegionBlock fails { SubtitleError } {
+    let reg: RegionBlock = RegionBlock.new("")
+    let first_line_no: u64 = lines[start_idx].line_no
+
+    for idx in (start_idx + 1u64)..end_idx {
+        let ls: LineSpan = lines[idx]
+        if find_arrow_in(bytes, ls.start, ls.end).is_some() {
+            fail .InvalidVttBlock { line: ls.line_no }
+        }
+        let i: u64 = ls.start
+        while i < ls.end {
+            while i < ls.end && is_ascii_space_or_tab(bytes[i]) { i += 1u64 }
+            if i >= ls.end { break }
+            let tok_start: u64 = i
+            while i < ls.end && !is_ascii_space_or_tab(bytes[i]) { i += 1u64 }
+            let tok_end: u64 = i
+
+            let colon: Option<u64> = .None
+            for c in tok_start..tok_end {
+                if bytes[c] == 58u8 {
+                    colon = .Some(c)
+                    break
+                }
+            }
+            let .Some(cpos) = colon else {
+                if strict { fail .InvalidVttBlock { line: ls.line_no } }
+                continue
+            }
+            let key: [u8] = bytes[tok_start..cpos]
+            let val_s: u64 = cpos + 1u64
+            let val_e: u64 = tok_end
+
+            if bytes_eq(key, "id") {
+                if val_s >= val_e {
+                    if strict { fail .InvalidVttBlock { line: ls.line_no } }
+                } else {
+                    reg.id = owned_slice_str(bytes, val_s, val_e)
+                }
+            } else if bytes_eq(key, "width") {
+                let p_res: Result<f64, SubtitleError> = try parse_percent_range(bytes, val_s, val_e, ls.line_no)
+                if p_res is .Ok(w) {
+                    reg.width_pct = w
+                } else if strict {
+                    fail .InvalidVttBlock { line: ls.line_no }
+                }
+            } else if bytes_eq(key, "lines") {
+                let vstr: str = owned_slice_str(bytes, val_s, val_e)
+                let parsed: Result<u64, SubtitleError> = try {
+                    try { std.text.parse_u64(vstr)? } catch { _ => fail .InvalidVttBlock { line: ls.line_no } }
+                }
+                if parsed is .Ok(lv) {
+                    reg.lines = lv
+                } else if strict {
+                    fail .InvalidVttBlock { line: ls.line_no }
+                }
+            } else if bytes_eq(key, "regionanchor") {
+                let ap_res: Result<AnchorPoint, SubtitleError> = try parse_anchor_point(bytes, val_s, val_e, ls.line_no)
+                if ap_res is .Ok(ap) {
+                    reg.region_anchor = ap
+                } else if strict {
+                    fail .InvalidVttBlock { line: ls.line_no }
+                }
+            } else if bytes_eq(key, "viewportanchor") {
+                let ap_res: Result<AnchorPoint, SubtitleError> = try parse_anchor_point(bytes, val_s, val_e, ls.line_no)
+                if ap_res is .Ok(ap) {
+                    reg.viewport_anchor = ap
+                } else if strict {
+                    fail .InvalidVttBlock { line: ls.line_no }
+                }
+            } else if bytes_eq(key, "scroll") {
+                let val: [u8] = bytes[val_s..val_e]
+                if bytes_eq(val, "up") {
+                    reg.scroll = .Up
+                } else if strict {
+                    fail .InvalidVttBlock { line: ls.line_no }
+                }
+            } else if strict {
+                fail .InvalidVttBlock { line: ls.line_no }
+            }
+        }
+    }
+
+    if strict && reg.id.is_empty() {
+        fail .InvalidVttBlock { line: first_line_no }
+    }
+    reg
+}
+
+priv fn parse_line_setting(bytes: [u8], val_s: u64, val_e: u64, line: u64) -> LineSetting fails { SubtitleError } {
+    if val_s >= val_e {
+        fail .InvalidCueSetting { line }
+    }
+    let comma: Option<u64> = .None
+    for i in val_s..val_e {
+        if bytes[i] == 44u8 {
+            comma = .Some(i)
+            break
+        }
+    }
+    let main_e: u64 = comma ?? val_e
+    let align_opt: Option<LineAlignment> = if comma is .Some(cp) {
+        let a_slice: [u8] = bytes[(cp + 1u64)..val_e]
+        if bytes_eq(a_slice, "start") {
+            .Some(.Start)
+        } else if bytes_eq(a_slice, "center") {
+            .Some(.Center)
+        } else if bytes_eq(a_slice, "end") {
+            .Some(.End)
+        } else {
+            fail .InvalidCueSetting { line }
+        }
+    } else {
+        .None
+    }
+
+    let main_slice: [u8] = bytes[val_s..main_e]
+    let lv: LineValue = if bytes_eq(main_slice, "auto") {
+        .Auto
+    } else if main_e > val_s && bytes[main_e - 1u64] == 37u8 {
+        let pct: f64 = parse_percent_range(bytes, val_s, main_e, line)?
+        .Percent(pct)
+    } else {
+        let num_str: str = owned_slice_str(bytes, val_s, main_e)
+        let iv: i64 = try {
+            std.text.parse_i64(num_str)?
+        } catch {
+            _ => fail .InvalidCueSetting { line },
+        }
+        .Number(iv)
+    }
+    LineSetting { value: lv, align: align_opt }
+}
+
+priv fn parse_position_setting(bytes: [u8], val_s: u64, val_e: u64, line: u64) -> PositionSetting fails { SubtitleError } {
+    if val_s >= val_e {
+        fail .InvalidCueSetting { line }
+    }
+    let comma: Option<u64> = .None
+    for i in val_s..val_e {
+        if bytes[i] == 44u8 {
+            comma = .Some(i)
+            break
+        }
+    }
+    let main_e: u64 = comma ?? val_e
+    let align_opt: Option<PositionAlignment> = if comma is .Some(cp) {
+        let a_slice: [u8] = bytes[(cp + 1u64)..val_e]
+        if bytes_eq(a_slice, "line-left") {
+            .Some(.LineLeft)
+        } else if bytes_eq(a_slice, "center") {
+            .Some(.Center)
+        } else if bytes_eq(a_slice, "line-right") {
+            .Some(.LineRight)
+        } else if bytes_eq(a_slice, "auto") {
+            .Some(.Auto)
+        } else {
+            fail .InvalidCueSetting { line }
+        }
+    } else {
+        .None
+    }
+    let pct: f64 = parse_percent_range(bytes, val_s, main_e, line)?
+    PositionSetting { value: pct, align: align_opt }
+}
+
+priv fn parse_vtt_cue_settings(bytes: [u8], start: u64, end: u64, line: u64, strict: bool) -> CueSettings fails { SubtitleError } {
+    let settings: CueSettings = CueSettings.empty()
+    let i: u64 = start
+    while i < end {
+        while i < end && is_ascii_space_or_tab(bytes[i]) { i += 1u64 }
+        if i >= end { break }
+        let tok_s: u64 = i
+        while i < end && !is_ascii_space_or_tab(bytes[i]) { i += 1u64 }
+        let tok_e: u64 = i
+
+        let colon: Option<u64> = .None
+        for c in tok_s..tok_e {
+            if bytes[c] == 58u8 {
+                colon = .Some(c)
+                break
+            }
+        }
+        let .Some(cpos) = colon else {
+            if strict { fail .InvalidCueSetting { line } }
+            continue
+        }
+        let key: [u8] = bytes[tok_s..cpos]
+        let val_s: u64 = cpos + 1u64
+        let val_e: u64 = tok_e
+        let val: [u8] = bytes[val_s..val_e]
+
+        if bytes_eq(key, "vertical") {
+            if bytes_eq(val, "rl") {
+                settings.vertical = .Some(.Rl)
+            } else if bytes_eq(val, "lr") {
+                settings.vertical = .Some(.Lr)
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if bytes_eq(key, "line") {
+            let lr: Result<LineSetting, SubtitleError> = try parse_line_setting(bytes, val_s, val_e, line)
+            if lr is .Ok(ls) {
+                settings.line = .Some(ls)
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if bytes_eq(key, "position") {
+            let pr: Result<PositionSetting, SubtitleError> = try parse_position_setting(bytes, val_s, val_e, line)
+            if pr is .Ok(ps) {
+                settings.position = .Some(ps)
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if bytes_eq(key, "size") {
+            let sr: Result<f64, SubtitleError> = try parse_percent_range(bytes, val_s, val_e, line)
+            if sr is .Ok(sz) {
+                settings.size = .Some(sz)
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if bytes_eq(key, "align") {
+            if bytes_eq(val, "start") {
+                settings.align = .Some(.Start)
+            } else if bytes_eq(val, "center") {
+                settings.align = .Some(.Center)
+            } else if bytes_eq(val, "end") {
+                settings.align = .Some(.End)
+            } else if bytes_eq(val, "left") {
+                settings.align = .Some(.Left)
+            } else if bytes_eq(val, "right") {
+                settings.align = .Some(.Right)
+            } else if !strict && bytes_eq(val, "middle") {
+                settings.align = .Some(.Center)
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if bytes_eq(key, "region") {
+            if val_s < val_e {
+                settings.r#region = .Some(owned_slice_str(bytes, val_s, val_e))
+            } else if strict {
+                fail .InvalidCueSetting { line }
+            }
+        } else if strict {
+            fail .InvalidCueSetting { line }
+        }
+    }
+    settings
+}
+
+priv fn parse_vtt_timing_line(bytes: [u8], ls: LineSpan, strict: bool) -> (Timestamp, Timestamp, CueSettings) fails { SubtitleError } {
+    let .Some(arrow) = find_arrow_in(bytes, ls.start, ls.end) else {
+        fail .InvalidCueTiming { line: ls.line_no }
+    }
+    let (s_start, s_end) = trim_ht_bounds(bytes, ls.start, arrow)
+    if s_start >= s_end {
+        fail .InvalidCueTiming { line: ls.line_no }
+    }
+    let start_ts: Timestamp = try {
+        parse_vtt_timestamp_bytes(bytes[s_start..s_end])?
+    } catch {
+        _ => fail .InvalidCueTiming { line: ls.line_no },
+    }
+
+    let p: u64 = arrow + 3u64
+    while p < ls.end && is_ascii_space_or_tab(bytes[p]) {
+        p += 1u64
+    }
+    if p >= ls.end {
+        fail .InvalidCueTiming { line: ls.line_no }
+    }
+    let (end_ts, after_end) = try {
+        parse_vtt_timestamp_at(bytes[0u64..ls.end], p)?
+    } catch {
+        _ => fail .InvalidCueTiming { line: ls.line_no },
+    }
+    if after_end < ls.end && !is_ascii_space_or_tab(bytes[after_end]) {
+        fail .InvalidCueTiming { line: ls.line_no }
+    }
+    if strict && end_ts.ms < start_ts.ms {
+        fail .InvalidCueTiming { line: ls.line_no }
+    }
+    let settings: CueSettings = parse_vtt_cue_settings(bytes, after_end, ls.end, ls.line_no, strict)?
+    (start_ts, end_ts, settings)
+}
+
+// --- Public WebVTT Parsers ---
+
+/// Parse a W3C WebVTT document from UTF-8 `src` with explicit `VttParseOptions`.
+pub fn parse_vtt_with(src: str, opts: VttParseOptions) -> SubtitleTrack fails { SubtitleError } {
+    let bytes: [u8] = src
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let lines: Vec<LineSpan> = split_lines_spans(bytes)
+    if lines.len() == 0u64 {
+        fail .Empty
+    }
+
+    // Validate mandatory `WEBVTT` header on line 1.
+    let h0: LineSpan = lines[0u64]
+    let h0_len: u64 = h0.end - h0.start
+    if h0_len < 6u64 {
+        fail .InvalidVttHeader { at: h0.start }
+    }
+    if !bytes_eq(bytes[h0.start..(h0.start + 6u64)], "WEBVTT") {
+        fail .InvalidVttHeader { at: h0.start }
+    }
+    if h0_len > 6u64 {
+        let sep: u8 = bytes[h0.start + 6u64]
+        if sep != 32u8 && sep != 9u8 {
+            fail .InvalidVttHeader { at: h0.start + 6u64 }
+        }
+    }
+
+    let track: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    if h0_len > 6u64 {
+        let (ts, te) = trim_ht_bounds(bytes, h0.start + 6u64, h0.end)
+        if ts < te {
+            track.metadata.title = .Some(owned_slice_str(bytes, ts, te))
+        }
+    }
+
+    // Consume any optional header metadata lines before the first blank line.
+    let idx: u64 = 1u64
+    let n_lines: u64 = lines.len()
+    while idx < n_lines {
+        let ls: LineSpan = lines[idx]
+        if is_blank_range(bytes, ls.start, ls.end) {
+            idx += 1u64
+            break
+        }
+        if find_arrow_in(bytes, ls.start, ls.end).is_some() {
+            fail .InvalidVttHeader { at: ls.start }
+        }
+        // Parse `Key: Value` header metadata line (e.g. `Kind: captions`, `Language: pt-BR`).
+        let colon: Option<u64> = .None
+        for c in ls.start..ls.end {
+            if bytes[c] == 58u8 {
+                colon = .Some(c)
+                break
+            }
+        }
+        if colon is .Some(cpos) {
+            let (ks, ke) = trim_ht_bounds(bytes, ls.start, cpos)
+            let (vs, ve) = trim_ht_bounds(bytes, cpos + 1u64, ls.end)
+            if ks < ke {
+                track.metadata.extra.push((owned_slice_str(bytes, ks, ke), owned_slice_str(bytes, vs, ve)))
+            }
+        }
+        idx += 1u64
+    }
+
+    // Parse remaining blank-line-delimited blocks.
+    while idx < n_lines {
+        while idx < n_lines && is_blank_range(bytes, lines[idx].start, lines[idx].end) {
+            idx += 1u64
+        }
+        if idx >= n_lines { break }
+
+        let b_start: u64 = idx
+        while idx < n_lines && !is_blank_range(bytes, lines[idx].start, lines[idx].end) {
+            idx += 1u64
+        }
+        let b_end: u64 = idx
+        let l0: LineSpan = lines[b_start]
+        let (t0s, t0e) = trim_ht_bounds(bytes, l0.start, l0.end)
+        let first_trimmed: [u8] = bytes[t0s..t0e]
+
+        // 1. NOTE comment block (`NOTE` alone or `NOTE ` / `NOTE\t`).
+        let is_note: bool = bytes_eq(first_trimmed, "NOTE")
+            || (t0e - t0s > 4u64
+                && bytes_eq(bytes[t0s..(t0s + 4u64)], "NOTE")
+                && is_ascii_space_or_tab(bytes[t0s + 4u64]))
+        if is_note {
+            let note_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            if t0e > t0s + 4u64 {
+                let (ns, ne) = trim_ht_bounds(bytes, t0s + 4u64, l0.end)
+                if ns < ne {
+                    note_buf.push_bytes(bytes[ns..ne])
+                }
+            }
+            for k in (b_start + 1u64)..b_end {
+                if !note_buf.is_empty() {
+                    note_buf.push_byte(10u8)
+                }
+                let lk: LineSpan = lines[k]
+                note_buf.push_bytes(bytes[lk.start..lk.end])
+            }
+            let note_text: str = note_buf.to_str() ?? ""
+            track.notes.push(NoteBlock {
+                text: move note_text,
+                before_cue: .Some(track.cues.len()),
+                start: .None,
+                end: .None,
+                style_name: .None,
+                speaker: .None,
+            })
+            continue
+        }
+
+        // 2. STYLE block.
+        if bytes_eq(first_trimmed, "STYLE") {
+            if opts.strict && track.cues.len() > 0u64 {
+                fail .InvalidVttBlock { line: l0.line_no }
+            }
+            let has_arrow: bool = false
+            let css_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in (b_start + 1u64)..b_end {
+                let lk: LineSpan = lines[k]
+                if find_arrow_in(bytes, lk.start, lk.end).is_some() {
+                    has_arrow = true
+                    break
+                }
+                if k > b_start + 1u64 {
+                    css_buf.push_byte(10u8)
+                }
+                css_buf.push_bytes(bytes[lk.start..lk.end])
+            }
+            if has_arrow {
+                if opts.strict {
+                    fail .InvalidVttBlock { line: l0.line_no }
+                }
+            } else {
+                let css_str: str = css_buf.to_str() ?? ""
+                track.styles.push(.VttCss(move css_str))
+            }
+            continue
+        }
+
+        // 3. REGION block.
+        if bytes_eq(first_trimmed, "REGION") {
+            if opts.strict && track.cues.len() > 0u64 {
+                fail .InvalidVttBlock { line: l0.line_no }
+            }
+            let reg: RegionBlock = parse_region_block(bytes, lines, b_start, b_end, opts.strict)?
+            track.regions.push(move reg)
+            continue
+        }
+
+        // 4. Cue block (with optional Cue ID line before timing line).
+        let cue_id: Option<str> = .None
+        let timing_idx: u64 = b_start
+        if find_arrow_in(bytes, l0.start, l0.end).is_some() {
+            timing_idx = b_start
+        } else if b_start + 1u64 < b_end && find_arrow_in(bytes, lines[b_start + 1u64].start, lines[b_start + 1u64].end).is_some() {
+            cue_id = .Some(owned_slice_str(bytes, l0.start, l0.end))
+            timing_idx = b_start + 1u64
+        } else {
+            if opts.strict {
+                fail .InvalidVttBlock { line: l0.line_no }
+            }
+            continue
+        }
+
+        let (start_ts, end_ts, settings) = parse_vtt_timing_line(bytes, lines[timing_idx], opts.strict)?
+        let payload_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in (timing_idx + 1u64)..b_end {
+            if k > timing_idx + 1u64 {
+                payload_buf.push_byte(10u8)
+            }
+            let lk: LineSpan = lines[k]
+            payload_buf.push_bytes(bytes[lk.start..lk.end])
+        }
+        let payload_str: str = payload_buf.to_str() ?? ""
+        let spans: Vec<TextSpan> = parse_vtt_cue_text(payload_str)
+        let speaker: Option<str> = find_first_voice_speaker(spans)
+
+        track.cues.push(Cue {
+            id: move cue_id,
+            start: start_ts,
+            end: end_ts,
+            settings: move settings,
+            style_name: .None,
+            speaker: move speaker,
+            layer: 0i64,
+            margin_l: 0i64,
+            margin_r: 0i64,
+            margin_v: 0i64,
+            effect: .None,
+            spans: move spans,
+        })
+    }
+
+    track
+}
+
+/// Parse a W3C WebVTT document from UTF-8 `src` using standard options.
+pub fn parse_vtt(src: str) -> SubtitleTrack fails { SubtitleError } {
+    parse_vtt_with(src, VttParseOptions.default_opts())?
+}
+
+/// Parse a W3C WebVTT document from UTF-8 `src` with strict W3C conformance checks.
+pub fn parse_vtt_strict(src: str) -> SubtitleTrack fails { SubtitleError } {
+    parse_vtt_with(src, VttParseOptions.strict_opts())?
+}
+
+/// Parse a W3C WebVTT document from raw UTF-8 bytes.
+pub fn parse_vtt_bytes(bytes: [u8]) -> SubtitleTrack fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let s: str = decode_utf8_bytes(bytes)?
+    parse_vtt(s)?
+}
+
+// --- Canonical W3C WebVTT Writer ---
+
+priv fn push_vtt_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let prev_nl: bool = false
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 38u8 {
+            out.push_str("&amp;")
+            prev_nl = false
+            i += 1u64
+        } else if ch == 60u8 {
+            out.push_str("&lt;")
+            prev_nl = false
+            i += 1u64
+        } else if ch == 62u8 {
+            out.push_str("&gt;")
+            prev_nl = false
+            i += 1u64
+        } else if ch == 0xC2u8 && i + 1u64 < n && b[i + 1u64] == 0xA0u8 {
+            out.push_str("&nbsp;")
+            prev_nl = false
+            i += 2u64
+        } else if ch == 0xE2u8 && i + 2u64 < n && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x8Eu8 {
+            out.push_str("&lrm;")
+            prev_nl = false
+            i += 3u64
+        } else if ch == 0xE2u8 && i + 2u64 < n && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x8Fu8 {
+            out.push_str("&rlm;")
+            prev_nl = false
+            i += 3u64
+        } else if ch == 13u8 {
+            // Normalize CR/CRLF to single LF and prevent blank-line block splits.
+            if !prev_nl {
+                out.push_byte(10u8)
+                prev_nl = true
+            }
+            if i + 1u64 < n && b[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if ch == 10u8 {
+            // Prevent blank lines inside a VTT cue payload (which would break the block).
+            if !prev_nl {
+                out.push_byte(10u8)
+                prev_nl = true
+            }
+            i += 1u64
+        } else {
+            out.push_byte(ch)
+            prev_nl = false
+            i += 1u64
+        }
+    }
+}
+
+priv fn push_vtt_tag_annotation(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch == 38u8 {
+            out.push_str("&amp;")
+        } else if ch == 60u8 {
+            out.push_str("&lt;")
+        } else if ch == 62u8 {
+            out.push_str("&gt;")
+        } else if ch == 10u8 || ch == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn push_vtt_classes(mut out: std.bytes.Bytes, classes: Vec<str>) {
+    for i in 0u64..classes.len() {
+        if classes.get_view(i) is .Some(cls) {
+            if !cls.is_empty() {
+                out.push_byte(46u8)
+                out.push_str(cls)
+            }
+        }
+    }
+}
+
+priv fn push_vtt_spans(mut out: std.bytes.Bytes, spans: Vec<TextSpan>) {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .Text(s) => push_vtt_escaped_text(mut out, s),
+                .Bold(ch) => {
+                    out.push_str("<b>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</b>")
+                },
+                .Italic(ch) => {
+                    out.push_str("<i>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</i>")
+                },
+                .Underline(ch) => {
+                    out.push_str("<u>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</u>")
+                },
+                .Strike(ch) => {
+                    out.push_str("<s>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</s>")
+                },
+                .Class { classes, children } => {
+                    out.push_str("<c")
+                    push_vtt_classes(mut out, classes)
+                    out.push_byte(62u8)
+                    push_vtt_spans(mut out, children)
+                    out.push_str("</c>")
+                },
+                .Voice { speaker, classes, children } => {
+                    out.push_str("<v")
+                    push_vtt_classes(mut out, classes)
+                    if !speaker.is_empty() {
+                        out.push_byte(32u8)
+                        push_vtt_tag_annotation(mut out, speaker)
+                    }
+                    out.push_byte(62u8)
+                    push_vtt_spans(mut out, children)
+                    out.push_str("</v>")
+                },
+                .Lang { lang, classes, children } => {
+                    out.push_str("<lang")
+                    push_vtt_classes(mut out, classes)
+                    if !lang.is_empty() {
+                        out.push_byte(32u8)
+                        push_vtt_tag_annotation(mut out, lang)
+                    }
+                    out.push_byte(62u8)
+                    push_vtt_spans(mut out, children)
+                    out.push_str("</lang>")
+                },
+                .Ruby(ch) => {
+                    out.push_str("<ruby>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</ruby>")
+                },
+                .RubyText(ch) => {
+                    out.push_str("<rt>")
+                    push_vtt_spans(mut out, ch)
+                    out.push_str("</rt>")
+                },
+                .FontColor { children, .. } => {
+                    push_vtt_spans(mut out, children)
+                },
+                .InlineTimestamp(ts) => {
+                    out.push_byte(60u8)
+                    push_vtt_timestamp(mut out, ts)
+                    out.push_byte(62u8)
+                },
+                .AssOverride(_) => {},
+            }
+        }
+    }
+}
+
+priv fn push_vtt_cue_settings(mut out: std.bytes.Bytes, settings: CueSettings) {
+    if settings.vertical is .Some(v) {
+        out.push_str(" vertical:")
+        out.push_str(v.as_vtt())
+    }
+    if settings.line is .Some(ls) {
+        out.push_str(" line:")
+        match ls.value {
+            .Percent(p) => {
+                push_clean_f64(mut out, p)
+                out.push_byte(37u8)
+            },
+            .Number(n) => out.push_i64(n),
+            .Auto => out.push_str("auto"),
+        }
+        if ls.align is .Some(la) {
+            out.push_byte(44u8)
+            out.push_str(la.as_vtt())
+        }
+    }
+    if settings.position is .Some(ps) {
+        out.push_str(" position:")
+        push_clean_f64(mut out, ps.value)
+        out.push_byte(37u8)
+        if ps.align is .Some(pa) {
+            out.push_byte(44u8)
+            out.push_str(pa.as_vtt())
+        }
+    }
+    if settings.size is .Some(sz) {
+        out.push_str(" size:")
+        push_clean_f64(mut out, sz)
+        out.push_byte(37u8)
+    }
+    if settings.align is .Some(a) {
+        out.push_str(" align:")
+        out.push_str(a.as_vtt())
+    }
+    if settings.r#region is .Some(rid) {
+        if !rid.is_empty() {
+            out.push_str(" region:")
+            out.push_str(rid)
+        }
+    }
+}
+
+priv fn push_vtt_note_block(mut out: std.bytes.Bytes, note: NoteBlock) {
+    out.push_str("\nNOTE")
+    if !note.text.is_empty() {
+        if note.text.contains("\n") {
+            out.push_byte(10u8)
+            // Guard against embedded blank lines inside a NOTE block.
+            let lines: Vec<LineSpan> = split_lines_spans(note.text)
+            let nb: [u8] = note.text
+            for i in 0u64..lines.len() {
+                if i > 0u64 { out.push_byte(10u8) }
+                let ls: LineSpan = lines[i]
+                if ls.start < ls.end {
+                    out.push_bytes(nb[ls.start..ls.end])
+                } else {
+                    out.push_byte(32u8)
+                }
+            }
+        } else {
+            out.push_byte(32u8)
+            out.push_str(note.text)
+        }
+    }
+    out.push_byte(10u8)
+}
+
+/// Format a `SubtitleTrack` as canonical W3C WebVTT, optionally including `NOTE` blocks.
+pub fn format_vtt_with(track: SubtitleTrack, include_notes: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("WEBVTT")
+    if track.metadata.title is .Some(title) {
+        let trimmed: view str = std.text.trim_view(title)
+        if !trimmed.is_empty() && !trimmed.contains("\n") && !trimmed.contains("\r") {
+            out.push_byte(32u8)
+            out.push_str(trimmed)
+        }
+    }
+    out.push_byte(10u8)
+
+    // Header metadata lines (only VTT-safe single-line key: value pairs).
+    for i in 0u64..track.metadata.extra.len() {
+        if track.metadata.extra.get_view(i) is .Some(pair) {
+            if !pair.0.is_empty()
+                && !pair.0.contains("\n")
+                && !pair.1.contains("\n")
+                && !pair.0.contains("-->")
+                && !pair.1.contains("-->")
+            {
+                out.push_str(pair.0)
+                out.push_str(": ")
+                out.push_str(pair.1)
+                out.push_byte(10u8)
+            }
+        }
+    }
+
+    // REGION blocks (must precede cues in W3C WebVTT).
+    for i in 0u64..track.regions.len() {
+        if track.regions.get_view(i) is .Some(reg) {
+            out.push_str("\nREGION\n")
+            if !reg.id.is_empty() {
+                out.push_str("id:")
+                out.push_str(reg.id)
+                out.push_byte(10u8)
+            }
+            out.push_str("width:")
+            push_clean_f64(mut out, reg.width_pct)
+            out.push_str("%\n")
+            out.push_str("lines:")
+            out.push_u64(reg.lines)
+            out.push_byte(10u8)
+            out.push_str("regionanchor:")
+            push_clean_f64(mut out, reg.region_anchor.x_pct)
+            out.push_str("%,")
+            push_clean_f64(mut out, reg.region_anchor.y_pct)
+            out.push_str("%\n")
+            out.push_str("viewportanchor:")
+            push_clean_f64(mut out, reg.viewport_anchor.x_pct)
+            out.push_str("%,")
+            push_clean_f64(mut out, reg.viewport_anchor.y_pct)
+            out.push_str("%\n")
+            if reg.scroll is .Up {
+                out.push_str("scroll:up\n")
+            }
+        }
+    }
+
+    // STYLE blocks (must precede cues in W3C WebVTT).
+    for i in 0u64..track.styles.len() {
+        if track.styles.get_view(i) is .Some(sb) {
+            if sb is .VttCss(css) {
+                out.push_str("\nSTYLE\n")
+                out.push_str(css)
+                out.push_byte(10u8)
+            }
+        }
+    }
+
+    // Cues interleaved with positioned NOTE blocks.
+    let cue_count: u64 = track.cues.len()
+    for ci in 0u64..cue_count {
+        if include_notes {
+            for ni in 0u64..track.notes.len() {
+                if track.notes.get_view(ni) is .Some(note) {
+                    if note.before_cue is .Some(pos) {
+                        if pos == ci {
+                            push_vtt_note_block(mut out, note)
+                        }
+                    }
+                }
+            }
+        }
+        if track.cues.get_view(ci) is .Some(cue) {
+            out.push_byte(10u8)
+            if cue.id is .Some(cid) {
+                if !cid.is_empty() && !cid.contains("-->") && !cid.contains("\n") && !cid.contains("\r") {
+                    out.push_str(cid)
+                    out.push_byte(10u8)
+                }
+            }
+            push_vtt_timestamp(mut out, cue.start)
+            out.push_str(" --> ")
+            push_vtt_timestamp(mut out, cue.end)
+            push_vtt_cue_settings(mut out, cue.settings)
+            out.push_byte(10u8)
+
+            // If cue carries an explicit speaker (e.g. from ASS) without a Voice span, wrap in `<v Speaker>...</v>`.
+            let wrap_speaker: Option<str> = if cue.speaker is .Some(spk) {
+                if !spk.is_empty() && !has_voice_span(cue.spans) {
+                    .Some(spk.clone())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if wrap_speaker is .Some(spk) {
+                out.push_str("<v ")
+                push_vtt_tag_annotation(mut out, spk)
+                out.push_byte(62u8)
+                push_vtt_spans(mut out, cue.spans)
+                out.push_str("</v>")
+            } else {
+                push_vtt_spans(mut out, cue.spans)
+            }
+            out.push_byte(10u8)
+        }
+    }
+
+    // Trailing NOTE blocks (unpositioned or positioned after the last cue).
+    if include_notes {
+        for ni in 0u64..track.notes.len() {
+            if track.notes.get_view(ni) is .Some(note) {
+                let emit_end: bool = match note.before_cue {
+                    .None => true,
+                    .Some(pos) => pos >= cue_count,
+                }
+                if emit_end {
+                    push_vtt_note_block(mut out, note)
+                }
+            }
+        }
+    }
+
+    out.to_str() ?? "WEBVTT\n"
+}
+
+/// Format a `SubtitleTrack` as canonical W3C WebVTT (preserving styles, regions, notes, cue settings, and markup).
+pub fn format_vtt(track: SubtitleTrack) -> str {
+    format_vtt_with(track, true)
+}

@@ -1,0 +1,306 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for VTT/SRT/ASS timestamp parsers,
+/// validators, and format detection, plus `std.Tape` property tests (timestamp round-trips across
+/// `0..=360_000_000 ms`, WebVTT/SRT/ASS lossless round-trips, timeline invariants, JSON validity,
+/// and trap-free arbitrary `[u8]` fuzzing across all parsers).
+namespace vtt_srt
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_timestamp_parsers_happy() -> bool fails { SubtitleError } {
+    let v1: Timestamp = parse_vtt_timestamp("00:00:00.000")?
+    let v2: Timestamp = parse_vtt_timestamp("01:23:45.678")?
+    let v3: Timestamp = parse_vtt_timestamp("12:34.567")?
+    let v4: Timestamp = parse_vtt_timestamp("250:59:59.999")?
+
+    let s1: Timestamp = parse_srt_timestamp("00:01:02,345")?
+    let s2: Timestamp = parse_srt_timestamp("105:00:09,001")?
+    let sl: Timestamp = parse_srt_timestamp_lenient("0:05:10.5")?
+
+    let a1: Timestamp = parse_ass_timestamp("0:00:01.25")?
+    let a2: Timestamp = parse_ass_timestamp("12:34:56.78")?
+
+    let ok1: bool = is_valid_timestamp("00:12:34.567")
+    let ok2: bool = is_valid_timestamp("00:12:34,567")
+    let ok3: bool = is_valid_timestamp("0:12:34.56")
+    let ok4: bool = is_valid_vtt_timestamp("05:10.001")
+    let ok5: bool = is_valid_srt_timestamp("00:05:10,001")
+    let ok6: bool = is_valid_ass_timestamp("1:05:10.01")
+
+    let f_vtt: SubtitleFormat = detect_format("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n")
+    let f_srt: SubtitleFormat = detect_format("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+    let f_ass: SubtitleFormat = detect_format("[Script Info]\nTitle: X\n")
+
+    v1.ms == 0u64
+        && v2.ms == 5_025_678u64
+        && v3.ms == 754_567u64
+        && v4.hours() == 250u64
+        && s1.ms == 62_345u64
+        && s2.hours() == 105u64
+        && sl.ms == 310_500u64
+        && a1.ms == 1_250u64
+        && a2.ms == 45_296_780u64
+        && ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+        && f_vtt == .WebVtt
+        && f_srt == .Srt
+        && f_ass == .Ass
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_timestamp_parsers_error_paths() -> bool {
+    let e1: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp("0:01:02.000")
+    let e2: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp("00:60:00.000")
+    let e3: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp("999999999999999999999:00:00.000")
+    let e4: Result<Timestamp, SubtitleError> = try parse_srt_timestamp("00:01:02.500")
+    let e5: Result<Timestamp, SubtitleError> = try parse_srt_timestamp("bad")
+    let e6: Result<Timestamp, SubtitleError> = try parse_ass_timestamp("0:01:02.500")
+    let e7: Result<Timestamp, SubtitleError> = try parse_ass_timestamp("0:01:60.00")
+
+    let b1: bool = !is_valid_timestamp("")
+    let b2: bool = !is_valid_timestamp("25:99:99.999")
+    let b3: bool = !is_valid_vtt_timestamp("00:01:02,000")
+    let b4: bool = !is_valid_srt_timestamp("00:01:02.000")
+    let b5: bool = !is_valid_ass_timestamp("0:01:02,50")
+    let unk: bool = detect_format("random garbage") == .Unknown
+
+    e1.is_err() && e2.is_err() && e3.is_err() && e4.is_err() && e5.is_err() && e6.is_err() && e7.is_err()
+        && b1 && b2 && b3 && b4 && b5 && unk
+}
+
+test "budget: VTT, SRT, and ASS timestamp parsers, validators & format detector allocate 0 heap bytes" {
+    assert zero_alloc_timestamp_parsers_happy()?
+    assert zero_alloc_timestamp_parsers_error_paths()
+}
+
+// --- `std.Tape` Property & Fuzz Generators ---
+
+priv fn draw_word(mut t: std.Tape, min_len: u64, max_extra: u64) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_ident(mut t: std.Tape, min_len: u64, max_extra: u64) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+test "property: timestamp round-trip across 0..=360_000_000 ms for VTT, SRT, and ASS" (_seed: u64, mut t: std.Tape) {
+    for _ in 0u64..16u64 {
+        let ms: u64 = t.pick(360_000_001u64)
+        let ts: Timestamp = Timestamp.from_ms(ms)
+
+        // WebVTT long and short forms are 100% lossless
+        let vtt_s: str = ts.format_vtt()
+        assert parse_vtt_timestamp(vtt_s)? == ts
+        assert is_valid_vtt_timestamp(vtt_s)
+
+        let vtt_short: str = ts.format_vtt_short()
+        assert parse_vtt_timestamp(vtt_short)? == ts
+
+        // SubRip form is 100% lossless
+        let srt_s: str = ts.format_srt()
+        assert parse_srt_timestamp(srt_s)? == ts
+        assert is_valid_srt_timestamp(srt_s)
+
+        // ASS centisecond form is exact for multiples of 10 ms and within <= 5 ms otherwise
+        let ass_s: str = ts.format_ass()
+        let parsed_ass: Timestamp = parse_ass_timestamp(ass_s)?
+        let diff: u64 = if parsed_ass.ms >= ts.ms { parsed_ass.ms - ts.ms } else { ts.ms - parsed_ass.ms }
+        assert diff <= 5u64
+
+        let exact_cs_ts: Timestamp = Timestamp.from_ms((ms / 10u64) * 10u64)
+        assert parse_ass_timestamp(exact_cs_ts.format_ass())? == exact_cs_ts
+    }
+}
+
+test "property: WebVTT lossless round-trip (cues, IDs, settings, speakers, markup, entities)" (_seed: u64, mut t: std.Tape) {
+    let track: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    track.metadata.title = .Some(draw_ident(mut t, 3u64, 8u64))
+
+    let reg: RegionBlock = RegionBlock.new(draw_ident(mut t, 2u64, 5u64))
+    reg.width_pct = (10u64 + t.pick(90u64)).to_f64()
+    reg.lines = 1u64 + t.pick(5u64)
+    if t.pick(2u64) == 1u64 { reg.scroll = .Up }
+    let reg_id: str = reg.id.clone()
+    track.regions.push(move reg)
+
+    let count: u64 = 1u64 + t.pick(5u64)
+    let cur_ms: u64 = t.pick(5_000u64)
+    for i in 0u64..count {
+        let dur: u64 = 500u64 + t.pick(4_000u64)
+        let start: Timestamp = Timestamp.from_ms(cur_ms)
+        let end: Timestamp = Timestamp.from_ms(cur_ms + dur)
+        cur_ms = cur_ms + dur + 100u64
+
+        let body_text: str = draw_word(mut t, 2u64, 16u64).concat(" & <ok>")
+        let inner: Vec<TextSpan> = Vec.new<TextSpan>()
+        if t.pick(2u64) == 1u64 {
+            let bch: Vec<TextSpan> = Vec.new<TextSpan>()
+            bch.push(.Text(body_text.clone()))
+            inner.push(.Bold(move bch))
+        } else {
+            inner.push(.Text(body_text.clone()))
+        }
+
+        let spk: str = draw_ident(mut t, 2u64, 6u64)
+        let top: Vec<TextSpan> = Vec.new<TextSpan>()
+        top.push(.Voice { speaker: spk.clone(), classes: Vec.new<str>(), children: move inner })
+
+        let cue: Cue = Cue.from_spans(start, end, move top)
+        cue.id = .Some("cue-${i}")
+        cue.speaker = .Some(move spk)
+        cue.settings.align = .Some(.Center)
+        cue.settings.size = .Some((20u64 + t.pick(80u64)).to_f64())
+        cue.settings.r#region = .Some(reg_id.clone())
+        track.cues.push(move cue)
+    }
+
+    let formatted: str = format_vtt(track)
+    let reparsed: SubtitleTrack = parse_vtt_strict(formatted)?
+    assert reparsed.cues.len() == track.cues.len()
+    assert reparsed.regions == track.regions
+    for i in 0u64..track.cues.len() {
+        assert reparsed.cues[i].id == track.cues[i].id
+        assert reparsed.cues[i].start == track.cues[i].start
+        assert reparsed.cues[i].end == track.cues[i].end
+        assert reparsed.cues[i].speaker == track.cues[i].speaker
+        assert reparsed.cues[i].settings == track.cues[i].settings
+        assert reparsed.cues[i].plain_text() == track.cues[i].plain_text()
+    }
+}
+
+test "property: SubRip (.srt) lossless round-trip (timings, coords, markup, multi-line)" (_seed: u64, mut t: std.Tape) {
+    let track: SubtitleTrack = SubtitleTrack.with_format(.Srt)
+    let count: u64 = 1u64 + t.pick(5u64)
+    let cur_ms: u64 = t.pick(10_000u64)
+    for _ in 0u64..count {
+        let dur: u64 = 500u64 + t.pick(4_000u64)
+        let l1: str = draw_ident(mut t, 2u64, 12u64)
+        let l2: str = draw_ident(mut t, 2u64, 12u64)
+        let spans: Vec<TextSpan> = Vec.new<TextSpan>()
+        let ich: Vec<TextSpan> = Vec.new<TextSpan>()
+        ich.push(.Text(l1))
+        spans.push(.Italic(move ich))
+        spans.push(.Text("\n".concat(l2)))
+
+        let cue: Cue = Cue.from_spans(Timestamp.from_ms(cur_ms), Timestamp.from_ms(cur_ms + dur), move spans)
+        if t.pick(2u64) == 1u64 {
+            cue.settings.srt_coords = .Some(SrtCoords {
+                x1: t.pick(200u64).to_i64(),
+                x2: (200u64 + t.pick(500u64)).to_i64(),
+                y1: t.pick(200u64).to_i64(),
+                y2: (200u64 + t.pick(300u64)).to_i64(),
+            })
+        }
+        track.cues.push(move cue)
+        cur_ms = cur_ms + dur + 100u64
+    }
+
+    let formatted: str = format_srt(track)
+    let reparsed: SubtitleTrack = parse_srt_strict(formatted)?
+    assert reparsed.cues.len() == track.cues.len()
+    for i in 0u64..track.cues.len() {
+        assert reparsed.cues[i].start == track.cues[i].start
+        assert reparsed.cues[i].end == track.cues[i].end
+        assert reparsed.cues[i].settings.srt_coords == track.cues[i].settings.srt_coords
+        assert reparsed.cues[i].plain_text() == track.cues[i].plain_text()
+    }
+}
+
+test "property: ASS v4+ lossless round-trip (centiseconds, commas in Text, bold/italic, speaker, JSON validity)" (_seed: u64, mut t: std.Tape) {
+    let track: SubtitleTrack = SubtitleTrack.with_format(.Ass)
+    track.metadata.title = .Some(draw_ident(mut t, 3u64, 8u64))
+    track.styles.push(.Ass(AssStyle.default_style()))
+
+    let count: u64 = 1u64 + t.pick(5u64)
+    let cur_cs: u64 = t.pick(1_000u64)
+    for _ in 0u64..count {
+        let dur_cs: u64 = 50u64 + t.pick(400u64)
+        let start: Timestamp = Timestamp.from_ms(cur_cs * 10u64)
+        let end: Timestamp = Timestamp.from_ms((cur_cs + dur_cs) * 10u64)
+        cur_cs = cur_cs + dur_cs + 10u64
+
+        let part1: str = draw_ident(mut t, 2u64, 8u64)
+        let part2: str = draw_ident(mut t, 2u64, 8u64)
+        let bch: Vec<TextSpan> = Vec.new<TextSpan>()
+        bch.push(.Text(part1.concat(", ").concat(part2)))
+        let spans: Vec<TextSpan> = Vec.new<TextSpan>()
+        spans.push(.Bold(move bch))
+        spans.push(.Text("\n".concat(draw_ident(mut t, 2u64, 6u64))))
+
+        let cue: Cue = Cue.from_spans(start, end, move spans)
+        cue.speaker = .Some(draw_ident(mut t, 2u64, 6u64))
+        cue.style_name = .Some("Default")
+        track.cues.push(move cue)
+    }
+
+    let formatted: str = format_ass(track)
+    let reparsed: SubtitleTrack = parse_ass(formatted)?
+    assert reparsed.cues.len() == track.cues.len()
+    for i in 0u64..track.cues.len() {
+        assert reparsed.cues[i].start == track.cues[i].start
+        assert reparsed.cues[i].end == track.cues[i].end
+        assert reparsed.cues[i].speaker == track.cues[i].speaker
+        assert reparsed.cues[i].plain_text() == track.cues[i].plain_text()
+    }
+
+    // Timeline invariant: fix_overlaps + shift round-trip + valid RFC 8259 JSON
+    let fixed: SubtitleTrack = fix_overlaps(reparsed, 10u64)
+    assert find_overlaps(fixed).len() == 0u64
+    let delta: i64 = (100u64 + t.pick(5_000u64)).to_i64()
+    let shifted_back: SubtitleTrack = shift_times(shift_times(fixed, delta), 0i64 - delta)
+    assert shifted_back.cues.len() == fixed.cues.len()
+    for i in 0u64..fixed.cues.len() {
+        assert shifted_back.cues[i].start == fixed.cues[i].start
+        assert shifted_back.cues[i].end == fixed.cues[i].end
+    }
+    let json_val: std.json.Value = std.json.decode<std.json.Value>(to_json(fixed))?
+    assert json_val.is_object()
+}
+
+test "fuzz: arbitrary bytes never trap in any parser, timestamp parser, or format detector" (_seed: u64, mut t: std.Tape) {
+    let raw: Vec<u8> = draw_bytes(mut t, 256u64)
+    let slice: [u8] = raw.view_of()
+
+    let _fmt: SubtitleFormat = detect_format_bytes(slice)
+    let _tv: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp_bytes(slice)
+    let _ts: Result<Timestamp, SubtitleError> = try parse_srt_timestamp_bytes(slice)
+    let _tsl: Result<Timestamp, SubtitleError> = try parse_srt_timestamp_lenient_bytes(slice)
+    let _ta: Result<Timestamp, SubtitleError> = try parse_ass_timestamp_bytes(slice)
+    let _pv: Result<SubtitleTrack, SubtitleError> = try parse_vtt_bytes(slice)
+    let _ps: Result<SubtitleTrack, SubtitleError> = try parse_srt_bytes(slice)
+    let _pa: Result<SubtitleTrack, SubtitleError> = try parse_ass_bytes(slice)
+    let _auto: Result<SubtitleTrack, SubtitleError> = try parse_auto_bytes(slice)
+
+    // Also fuzz markup parsers directly with lossy UTF-8 text (nested tags, braces, entities)
+    let lossy: str = std.text.from_utf8_lossy(slice)
+    let _vspans: Vec<TextSpan> = parse_vtt_cue_text(lossy)
+    let _sspans: Vec<TextSpan> = parse_srt_cue_text(lossy)
+    let _aspans: (Vec<TextSpan>, CueSettings) = parse_ass_text(lossy)
+
+    // Structured prefix fuzzing to exercise deep parser state machines without trapping
+    let _fv: Result<SubtitleTrack, SubtitleError> = try parse_vtt("WEBVTT\n\n".concat(lossy))
+    let _fvs: Result<SubtitleTrack, SubtitleError> = try parse_vtt_strict("WEBVTT\n\n".concat(lossy))
+    let _fs: Result<SubtitleTrack, SubtitleError> = try parse_srt("1\n00:00:01,000 --> 00:00:02,000\n".concat(lossy))
+    let _fa: Result<SubtitleTrack, SubtitleError> = try parse_ass("[Events]\nFormat: Start,End,Text\nDialogue: ".concat(lossy))
+    assert true
+}

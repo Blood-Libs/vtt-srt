@@ -1,0 +1,211 @@
+/// Tests for SubRip (`.srt`) strict/lenient parsing & formatting and ASS/SSA v4+ parsing & formatting.
+namespace vtt_srt
+
+test "srt: BOM, CRLF, multi-line, HTML tags, font color, coordinates, and canonical round-trip" {
+    let sample: str = "\u{FEFF}1\r\n"
+        .concat("00:00:01,000 --> 00:00:04,500 X1:100 X2:620 Y1:400 Y2:460\r\n")
+        .concat("<b>Olá, mundo!</b>\r\n")
+        .concat("<i>Segunda linha</i> com <u>sublinhado</u>.\r\n")
+        .concat("\r\n")
+        .concat("2\r\n")
+        .concat("00:00:05,250 --> 00:00:08,000\r\n")
+        .concat("<font color=\"#FFFF00\">Aviso importante</font> e {i}itálico legado{/i}\r\n")
+
+    let track: SubtitleTrack = parse_srt_strict(sample)?
+    assert track.metadata.source_format == .Srt
+    assert track.cues.len() == 2u64
+    assert track.cues[0u64].id == .Some("1")
+    assert track.cues[0u64].start.ms == 1_000u64
+    assert track.cues[0u64].end.ms == 4_500u64
+    assert track.cues[0u64].settings.srt_coords == .Some(SrtCoords { x1: 100i64, x2: 620i64, y1: 400i64, y2: 460i64 })
+    assert track.cues[0u64].plain_text() == "Olá, mundo!\nSegunda linha com sublinhado."
+
+    assert track.cues[1u64].start.ms == 5_250u64
+    assert track.cues[1u64].end.ms == 8_000u64
+    assert track.cues[1u64].plain_text() == "Aviso importante e itálico legado"
+
+    // Canonical writer preserves markup and coordinates and renumbers 1..N
+    let out: str = format_srt(track)
+    assert out.contains("00:00:01,000 --> 00:00:04,500 X1:100 X2:620 Y1:400 Y2:460")
+    assert out.contains("<b>Olá, mundo!</b>")
+    assert out.contains("<font color=\"#FFFF00\">Aviso importante</font>")
+
+    let reparsed: SubtitleTrack = parse_srt_strict(out)?
+    assert reparsed == track
+
+    // Plain writer strips all tags and coords
+    let plain_out: str = format_srt_plain(track)
+    assert !plain_out.contains("<b>")
+    assert !plain_out.contains("<font")
+    assert !plain_out.contains("X1:")
+    assert plain_out.contains("Olá, mundo!")
+}
+
+test "srt: lenient tolerances vs strict rejections" {
+    // Lenient input: dot timestamps, 1-digit hour, 1 fractional digit, missing cue index, extra blank lines
+    let messy: str = "\n\n"
+        .concat("0:00:01.5 --> 0:00:03.25\n")
+        .concat("First line\n")
+        .concat("\n\n\n")
+        .concat("42\n")
+        .concat("00:00:04.000 --> 00:00:06,500\n")
+        .concat("{\\an8}Top subtitle\n")
+
+    let track: SubtitleTrack = parse_srt(messy)?
+    assert track.cues.len() == 2u64
+    assert track.cues[0u64].start.ms == 1_500u64
+    assert track.cues[0u64].end.ms == 3_250u64
+    assert track.cues[0u64].plain_text() == "First line"
+    assert track.cues[1u64].id == .Some("42")
+    assert track.cues[1u64].start.ms == 4_000u64
+    assert track.cues[1u64].end.ms == 6_500u64
+    assert track.cues[1u64].plain_text() == "Top subtitle"
+
+    // Strict mode rejects missing index and dot separator
+    let s_err1: Result<SubtitleTrack, SubtitleError> = try parse_srt_strict(messy)
+    assert s_err1 is .Err(.InvalidSrtIndex { .. })
+
+    let s_err2: Result<SubtitleTrack, SubtitleError> = try parse_srt_strict("1\n00:00:01.000 --> 00:00:02,000\nHi\n")
+    assert s_err2 is .Err(.InvalidCueTiming { .. })
+
+    let s_err3: Result<SubtitleTrack, SubtitleError> = try parse_srt_strict("1\n00:00:05,000 --> 00:00:02,000\nHi\n")
+    assert s_err3 is .Err(.InvalidCueTiming { .. })
+}
+
+test "ass: full ASS v4+ with Script Info, Styles (&HAABBGGRR), reordered Events Format, commas in Text, Comment, escapes & overrides" {
+    let sample: str = "[Script Info]\n"
+        .concat("; Script generated for test\n")
+        .concat("Title: Episode 01\n")
+        .concat("ScriptType: v4.00+\n")
+        .concat("PlayResX: 1920\n")
+        .concat("PlayResY: 1080\n")
+        .concat("WrapStyle: 2\n")
+        .concat("ScaledBorderAndShadow: yes\n")
+        .concat("\n")
+        .concat("[V4+ Styles]\n")
+        .concat("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+        .concat("Style: Default,Noto Sans,48,&H00FFFFFF,&H000000FF,&H80102030,&H00000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,20,20,30,1\n")
+        .concat("\n")
+        .concat("[Events]\n")
+        .concat("Format: Style, Name, End, Start, Layer, MarginL, MarginR, MarginV, Effect, Text\n")
+        .concat("Comment: Default,Translator,0:00:00.50,0:00:00.00,0,0,0,0,,Check phrasing, please\n")
+        .concat("Dialogue: Default,Alice,0:00:04.25,0:00:01.10,1,15,15,20,Banner,{\\an8\\b1}Hello, world,{\\i1} how\\hare you?{\\i0}{\\b0}\\NSecond, line!\n")
+        .concat("Dialogue: Default,Bob,0:00:08.00,0:00:05.00,0,0,0,0,,{\\pos(320,240)}{\\u1}Under{\\u0} and {\\s1}strike{\\s0}\n")
+
+    let track: SubtitleTrack = parse_ass(sample)?
+    assert track.metadata.source_format == .Ass
+    assert track.metadata.title == .Some("Episode 01")
+    assert track.metadata.script_type == .Some("v4.00+")
+    assert track.metadata.play_res_x == .Some(1920u64)
+    assert track.metadata.play_res_y == .Some(1080u64)
+    assert track.metadata.wrap_style == .Some(2i64)
+
+    // Style & color decoding
+    assert track.styles.len() == 1u64
+    let .Ass(st) = track.styles[0u64] else { assert false; return }
+    assert st.name == "Default"
+    assert st.fontname == "Noto Sans"
+    assert st.fontsize == 48.0
+    assert st.primary_colour == AssColor.new(0x00u8, 0xFFu8, 0xFFu8, 0xFFu8)
+    assert st.outline_colour == AssColor.new(0x80u8, 0x10u8, 0x20u8, 0x30u8)
+    assert st.outline_colour.format() == "&H80102030"
+    assert st.bold
+    assert !st.italic
+    assert st.outline == 2.5
+
+    // Comment captured in notes (not cues!) with commas intact
+    assert track.notes.len() == 1u64
+    assert track.notes[0u64].text == "Check phrasing, please"
+    assert track.notes[0u64].speaker == .Some("Translator")
+    assert track.notes[0u64].start == .Some(Timestamp.from_ms(0u64))
+    assert track.notes[0u64].end == .Some(Timestamp.from_ms(500u64))
+
+    // Dynamic reordered columns properly mapped End vs Start, Name, Layer, Effect, and preserved all commas in Text!
+    assert track.cues.len() == 2u64
+    assert track.cues[0u64].start.ms == 1_100u64
+    assert track.cues[0u64].end.ms == 4_250u64
+    assert track.cues[0u64].layer == 1i64
+    assert track.cues[0u64].speaker == .Some("Alice")
+    assert track.cues[0u64].style_name == .Some("Default")
+    assert track.cues[0u64].effect == .Some("Banner")
+    assert track.cues[0u64].settings.align == .Some(.Center)
+    assert track.cues[0u64].settings.line == .Some(LineSetting { value: .Percent(0.0), align: .Some(.Start) })
+    assert track.cues[0u64].plain_text() == "Hello, world, how\u{00A0}are you?\nSecond, line!"
+
+    assert track.cues[1u64].start.ms == 5_000u64
+    assert track.cues[1u64].end.ms == 8_000u64
+    assert track.cues[1u64].speaker == .Some("Bob")
+    assert track.cues[1u64].plain_text() == "Under and strike"
+
+    // Canonical ASS round-trip
+    let formatted: str = format_ass(track)
+    assert formatted.contains("[Script Info]")
+    assert formatted.contains("[V4+ Styles]")
+    assert formatted.contains("[Events]")
+    assert formatted.contains("{\\an8}")
+    assert formatted.contains("{\\pos(320,240)}")
+    assert formatted.contains("\\N")
+    assert formatted.contains("\\h")
+
+    let reparsed: SubtitleTrack = parse_ass(formatted)?
+    assert reparsed.cues.len() == 2u64
+    assert reparsed.cues[0u64].plain_text() == track.cues[0u64].plain_text()
+    assert reparsed.cues[0u64].start == track.cues[0u64].start
+    assert reparsed.cues[0u64].end == track.cues[0u64].end
+    assert reparsed.cues[0u64].speaker == track.cues[0u64].speaker
+    assert reparsed.cues[1u64].plain_text() == track.cues[1u64].plain_text()
+    assert reparsed.notes.len() == 1u64
+    assert reparsed.notes[0u64].text == "Check phrasing, please"
+}
+
+test "ass: AssColor supports 6-digit hex, trailing &, and legacy SSA decimal integer" {
+    let c6: AssColor = AssColor.parse("&H112233&")?
+    assert c6 == AssColor.new(0x00u8, 0x11u8, 0x22u8, 0x33u8)
+    let cdec: AssColor = AssColor.parse("16777215")?
+    assert cdec == AssColor.white()
+}
+
+test "srt: case-insensitive HTML tags, literal angle brackets, CRLF output, and renumbering" {
+    let src: str = "99\n00:00:01,000 --> 00:00:03,000\n<B>Bold</B> <FONT COLOR='cyan'>Cyan</FONT> if x < 5 and y > 2\n\n"
+        .concat("7\n00:00:04,000 --> 00:00:06,000\n<font color=#00FF00>Green</font>\n")
+    let t: SubtitleTrack = parse_srt_strict(src)?
+    assert t.cues.len() == 2u64
+    assert t.cues[0u64].plain_text() == "Bold Cyan if x < 5 and y > 2"
+    assert t.cues[1u64].plain_text() == "Green"
+
+    let crlf_out: str = format_srt_with(t, SrtFormatOptions { strip_tags: false, use_crlf: true, include_coords: true })
+    assert crlf_out.starts_with("1\r\n00:00:01,000 --> 00:00:03,000\r\n")
+    assert crlf_out.contains("\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n")
+    let reparsed: SubtitleTrack = parse_srt_strict(crlf_out)?
+    assert reparsed.cues[0u64].plain_text() == "Bold Cyan if x < 5 and y > 2"
+    assert reparsed.cues[1u64].plain_text() == "Green"
+}
+
+test "ass: legacy SSA v4 Marked=0, custom style Format order, overlapping style toggles & \\r reset" {
+    let ssa: str = "\u{FEFF}[Script Info]\r\n"
+        .concat("ScriptType: v4.00\r\n")
+        .concat("\r\n")
+        .concat("[V4 Styles]\r\n")
+        .concat("Format: Fontname, Name, PrimaryColour, Fontsize, Bold\r\n")
+        .concat("Style: Roboto,Main,&H00112233,36,1\r\n")
+        .concat("\r\n")
+        .concat("[Events]\r\n")
+        .concat("Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n")
+        .concat("Dialogue: Marked=0,0:00:01.00,0:00:04.00,Main,Narrator,0,0,0,,{\\b700}Bold {\\i1}Both{\\b0} Italic{\\i0} {\\u1\\i1}Reset{\\r}Plain\r\n")
+
+    let track: SubtitleTrack = parse_ass(ssa)?
+    assert track.styles.len() == 1u64
+    let .Ass(st) = track.styles[0u64] else { assert false; return }
+    assert st.name == "Main"
+    assert st.fontname == "Roboto"
+    assert st.fontsize == 36.0
+    assert st.bold
+    assert st.primary_colour == AssColor.new(0x00u8, 0x11u8, 0x22u8, 0x33u8)
+
+    assert track.cues.len() == 1u64
+    assert track.cues[0u64].speaker == .Some("Narrator")
+    assert track.cues[0u64].plain_text() == "Bold Both Italic ResetPlain"
+    let vtt_out: str = format_vtt(track)
+    assert vtt_out.contains("<b>Bold <i>Both</i></b><i> Italic</i>")
+    assert vtt_out.contains("<u><i>Reset</i></u>Plain")
+}

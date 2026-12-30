@@ -1,0 +1,551 @@
+/// Exact integer-millisecond subtitle `Timestamp`, zero-allocation parsers and validators
+/// for W3C WebVTT (`HH:MM:SS.mmm` / `MM:SS.mmm`), SubRip (`HH:MM:SS,mmm`), and ASS/SSA (`H:MM:SS.cc`),
+/// and canonical formatters.
+namespace vtt_srt
+
+/// Exact subtitle timestamp stored as integer milliseconds (`ms: u64`) with zero floating-point drift.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Timestamp {
+    /// Elapsed milliseconds from the start of the media timeline.
+    pub ms: u64,
+}
+
+/// Construct the zero timestamp (`00:00:00.000`).
+pub fn Timestamp.zero() -> Timestamp {
+    Timestamp { ms: 0u64 }
+}
+
+/// Construct a `Timestamp` directly from integer milliseconds.
+pub fn Timestamp.from_ms(ms: u64) -> Timestamp {
+    Timestamp { ms }
+}
+
+/// Construct a `Timestamp` from hours, minutes (`0..=59`), seconds (`0..=59`), and milliseconds (`0..=999`).
+pub fn Timestamp.from_hms_ms(hours: u64, minutes: u64, seconds: u64, millis: u64) -> Timestamp fails { SubtitleError } {
+    if minutes >= 60u64 || seconds >= 60u64 || millis >= 1000u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    let rem_ms: u64 = minutes * 60_000u64 + seconds * 1_000u64 + millis
+    let max_hours: u64 = (std.u64.MAX - rem_ms) / 3_600_000u64
+    if hours > max_hours {
+        fail .Overflow
+    }
+    Timestamp { ms: hours * 3_600_000u64 + rem_ms }
+}
+
+/// Construct a `Timestamp` from ASS/SSA parts (`H`, `MM`, `SS`, `cc` centiseconds where `1 cs == 10 ms` exact).
+pub fn Timestamp.from_ass_parts(hours: u64, minutes: u64, seconds: u64, centis: u64) -> Timestamp fails { SubtitleError } {
+    if centis >= 100u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    Timestamp.from_hms_ms(hours, minutes, seconds, centis * 10u64)?
+}
+
+/// Return the raw millisecond value.
+pub fn Timestamp.as_ms(t: Timestamp) -> u64 {
+    t.ms
+}
+
+/// Return the whole hours component (may exceed 99).
+pub fn Timestamp.hours(t: Timestamp) -> u64 {
+    t.ms / 3_600_000u64
+}
+
+/// Return the minutes component (`0..=59`).
+pub fn Timestamp.minutes(t: Timestamp) -> u64 {
+    (t.ms / 60_000u64) % 60u64
+}
+
+/// Return the seconds component (`0..=59`).
+pub fn Timestamp.seconds(t: Timestamp) -> u64 {
+    (t.ms / 1_000u64) % 60u64
+}
+
+/// Return the milliseconds component (`0..=999`).
+pub fn Timestamp.millis(t: Timestamp) -> u64 {
+    t.ms % 1_000u64
+}
+
+/// Return the truncated centiseconds component (`0..=99`).
+pub fn Timestamp.centis(t: Timestamp) -> u64 {
+    (t.ms % 1_000u64) / 10u64
+}
+
+/// Add `delta` milliseconds with overflow checking.
+pub fn Timestamp.checked_add_ms(t: Timestamp, delta: u64) -> Timestamp fails { SubtitleError } {
+    if delta > std.u64.MAX - t.ms {
+        fail .Overflow
+    }
+    Timestamp { ms: t.ms + delta }
+}
+
+/// Shift a timestamp by signed `delta_ms`, clamping negative results to `0` and overflow to `std.u64.MAX`.
+pub fn Timestamp.shift_clamped(t: Timestamp, delta_ms: i64) -> Timestamp {
+    if delta_ms >= 0i64 {
+        let add: u64 = delta_ms.to_u64()
+        if add > std.u64.MAX - t.ms {
+            Timestamp { ms: std.u64.MAX }
+        } else {
+            Timestamp { ms: t.ms + add }
+        }
+    } else {
+        // Compute unsigned magnitude safely even for `std.i64.MIN`.
+        let mag: u64 = if delta_ms == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (0i64 - delta_ms).to_u64()
+        }
+        if mag >= t.ms {
+            Timestamp { ms: 0u64 }
+        } else {
+            Timestamp { ms: t.ms - mag }
+        }
+    }
+}
+
+/// Shift a timestamp by signed `delta_ms`, failing on negative result or `u64` overflow.
+pub fn Timestamp.shift_checked(t: Timestamp, delta_ms: i64, cue_index: u64) -> Timestamp fails { SubtitleError } {
+    if delta_ms >= 0i64 {
+        let add: u64 = delta_ms.to_u64()
+        if add > std.u64.MAX - t.ms {
+            fail .Overflow
+        }
+        Timestamp { ms: t.ms + add }
+    } else {
+        let mag: u64 = if delta_ms == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (0i64 - delta_ms).to_u64()
+        }
+        if mag > t.ms {
+            fail .NegativeTimestamp { cue_index }
+        }
+        Timestamp { ms: t.ms - mag }
+    }
+}
+
+/// Saturating duration in milliseconds from `start` to `end` (`0` if `end <= start`).
+pub fn Timestamp.duration_since(end: Timestamp, start: Timestamp) -> u64 {
+    if end.ms >= start.ms { end.ms - start.ms } else { 0u64 }
+}
+
+// --- Zero-Allocation Internal Digit Helpers ---
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn parse_two_digits(bytes: [u8], pos: u64) -> u64 fails { SubtitleError } {
+    if pos + 2u64 > bytes.len() {
+        fail .InvalidTimestamp { at: pos }
+    }
+    let d0: u8 = bytes[pos]
+    let d1: u8 = bytes[pos + 1u64]
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) {
+        fail .InvalidTimestamp { at: pos }
+    }
+    (d0 - 48u8).to_u64() * 10u64 + (d1 - 48u8).to_u64()
+}
+
+@inline
+priv fn parse_three_digits(bytes: [u8], pos: u64) -> u64 fails { SubtitleError } {
+    if pos + 3u64 > bytes.len() {
+        fail .InvalidTimestamp { at: pos }
+    }
+    let d0: u8 = bytes[pos]
+    let d1: u8 = bytes[pos + 1u64]
+    let d2: u8 = bytes[pos + 2u64]
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) || !is_ascii_digit(d2) {
+        fail .InvalidTimestamp { at: pos }
+    }
+    (d0 - 48u8).to_u64() * 100u64 + (d1 - 48u8).to_u64() * 10u64 + (d2 - 48u8).to_u64()
+}
+
+priv fn parse_digits_u64(bytes: [u8], pos: u64, min_digits: u64) -> (u64, u64, u64) fails { SubtitleError } {
+    let n: u64 = bytes.len()
+    let i: u64 = pos
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n && is_ascii_digit(bytes[i]) {
+        let d: u64 = (bytes[i] - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidTimestamp { at: i }
+        }
+        acc = acc * 10u64 + d
+        count += 1u64
+        i += 1u64
+    }
+    if count < min_digits {
+        fail .InvalidTimestamp { at: pos }
+    }
+    (acc, count, i)
+}
+
+priv fn compose_timestamp_at(hours: u64, minutes: u64, seconds: u64, millis: u64, err_at: u64) -> Timestamp fails { SubtitleError } {
+    if minutes >= 60u64 || seconds >= 60u64 || millis >= 1000u64 {
+        fail .InvalidTimestamp { at: err_at }
+    }
+    let rem_ms: u64 = minutes * 60_000u64 + seconds * 1_000u64 + millis
+    let max_hours: u64 = (std.u64.MAX - rem_ms) / 3_600_000u64
+    if hours > max_hours {
+        fail .InvalidTimestamp { at: err_at }
+    }
+    Timestamp { ms: hours * 3_600_000u64 + rem_ms }
+}
+
+// --- Zero-Allocation WebVTT Timestamp Parsers ---
+
+/// Parse a W3C WebVTT timestamp (`HH:MM:SS.mmm` with 2+ hour digits, or short `MM:SS.mmm`)
+/// starting at byte offset `pos`. Returns `(timestamp, next_offset)`. Zero heap allocations.
+pub fn parse_vtt_timestamp_at(bytes: [u8], pos: u64) -> (Timestamp, u64) fails { SubtitleError } {
+    let n: u64 = bytes.len()
+    let (first, first_digits, after_first) = parse_digits_u64(bytes, pos, 2u64)?
+    if after_first >= n || bytes[after_first] != 58u8 {
+        fail .InvalidTimestamp { at: after_first }
+    }
+    let p2: u64 = after_first + 1u64
+    let second: u64 = parse_two_digits(bytes, p2)?
+    let after_second: u64 = p2 + 2u64
+    if after_second >= n {
+        fail .InvalidTimestamp { at: after_second }
+    }
+
+    let sep: u8 = bytes[after_second]
+    if sep == 58u8 {
+        // Long form: HH+:MM:SS.mmm
+        let p3: u64 = after_second + 1u64
+        let secs: u64 = parse_two_digits(bytes, p3)?
+        let dot_pos: u64 = p3 + 2u64
+        if dot_pos >= n || bytes[dot_pos] != 46u8 {
+            fail .InvalidTimestamp { at: dot_pos }
+        }
+        let ms: u64 = parse_three_digits(bytes, dot_pos + 1u64)?
+        let ts: Timestamp = compose_timestamp_at(first, second, secs, ms, pos)?
+        (ts, dot_pos + 4u64)
+    } else if sep == 46u8 {
+        // Short form: MM:SS.mmm — strictly 2 digits for minutes per W3C WebVTT §6.1.
+        if first_digits != 2u64 || first >= 60u64 {
+            fail .InvalidTimestamp { at: pos }
+        }
+        let ms: u64 = parse_three_digits(bytes, after_second + 1u64)?
+        let ts: Timestamp = compose_timestamp_at(0u64, first, second, ms, pos)?
+        (ts, after_second + 4u64)
+    } else {
+        fail .InvalidTimestamp { at: after_second }
+    }
+}
+
+/// Parse an entire W3C WebVTT timestamp from raw bytes (`HH:MM:SS.mmm` or `MM:SS.mmm`). Zero heap allocations.
+pub fn parse_vtt_timestamp_bytes(bytes: [u8]) -> Timestamp fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    let (ts, end_pos) = parse_vtt_timestamp_at(bytes, 0u64)?
+    if end_pos != bytes.len() {
+        fail .InvalidTimestamp { at: end_pos }
+    }
+    ts
+}
+
+/// Parse an entire W3C WebVTT timestamp from a `str` (`HH:MM:SS.mmm` or `MM:SS.mmm`).
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn parse_vtt_timestamp(s: str) -> Timestamp fails { SubtitleError } {
+    parse_vtt_timestamp_bytes(s)?
+}
+
+// --- Zero-Allocation SubRip (.srt) Timestamp Parsers ---
+
+/// Parse a SubRip `.srt` timestamp starting at byte offset `pos`.
+/// Strict mode requires `HH+:MM:SS,mmm` (2+ hour digits, comma separator, 3 ms digits).
+/// Lenient mode accepts 1+ hour digits, `,` or `.` separator, and 1..=3 fractional digits.
+/// Zero heap allocations.
+pub fn parse_srt_timestamp_at(bytes: [u8], pos: u64, lenient: bool) -> (Timestamp, u64) fails { SubtitleError } {
+    let n: u64 = bytes.len()
+    let min_h: u64 = if lenient { 1u64 } else { 2u64 }
+    let (hours, _h_digits, after_h) = parse_digits_u64(bytes, pos, min_h)?
+    if after_h >= n || bytes[after_h] != 58u8 {
+        fail .InvalidTimestamp { at: after_h }
+    }
+    let p_min: u64 = after_h + 1u64
+    let minutes: u64 = parse_two_digits(bytes, p_min)?
+    let colon2: u64 = p_min + 2u64
+    if colon2 >= n || bytes[colon2] != 58u8 {
+        fail .InvalidTimestamp { at: colon2 }
+    }
+    let p_sec: u64 = colon2 + 1u64
+    let seconds: u64 = parse_two_digits(bytes, p_sec)?
+    let sep_pos: u64 = p_sec + 2u64
+    if sep_pos >= n {
+        fail .InvalidTimestamp { at: sep_pos }
+    }
+    let sep: u8 = bytes[sep_pos]
+    let sep_ok: bool = if lenient { sep == 44u8 || sep == 46u8 } else { sep == 44u8 }
+    if !sep_ok {
+        fail .InvalidTimestamp { at: sep_pos }
+    }
+
+    let p_ms: u64 = sep_pos + 1u64
+    if !lenient {
+        let ms: u64 = parse_three_digits(bytes, p_ms)?
+        let ts: Timestamp = compose_timestamp_at(hours, minutes, seconds, ms, pos)?
+        (ts, p_ms + 3u64)
+    } else {
+        // Lenient: accept 1..=3 fractional digits right-padded to milliseconds.
+        let i: u64 = p_ms
+        let ms: u64 = 0u64
+        let count: u64 = 0u64
+        while i < n && count < 3u64 && is_ascii_digit(bytes[i]) {
+            ms = ms * 10u64 + (bytes[i] - 48u8).to_u64()
+            count += 1u64
+            i += 1u64
+        }
+        if count == 0u64 {
+            fail .InvalidTimestamp { at: p_ms }
+        }
+        let scaled_ms: u64 = if count == 1u64 {
+            ms * 100u64
+        } else if count == 2u64 {
+            ms * 10u64
+        } else {
+            ms
+        }
+        let ts: Timestamp = compose_timestamp_at(hours, minutes, seconds, scaled_ms, pos)?
+        (ts, i)
+    }
+}
+
+/// Parse an entire strict SubRip timestamp (`HH:MM:SS,mmm`) from raw bytes. Zero heap allocations.
+pub fn parse_srt_timestamp_bytes(bytes: [u8]) -> Timestamp fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    let (ts, end_pos) = parse_srt_timestamp_at(bytes, 0u64, false)?
+    if end_pos != bytes.len() {
+        fail .InvalidTimestamp { at: end_pos }
+    }
+    ts
+}
+
+/// Parse an entire strict SubRip timestamp (`HH:MM:SS,mmm`) from a `str`.
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn parse_srt_timestamp(s: str) -> Timestamp fails { SubtitleError } {
+    parse_srt_timestamp_bytes(s)?
+}
+
+/// Parse an entire lenient SubRip timestamp (accepts `.` or `,`, 1+ hour digits, 1..=3 fractional digits).
+/// Zero heap allocations.
+pub fn parse_srt_timestamp_lenient_bytes(bytes: [u8]) -> Timestamp fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    let (ts, end_pos) = parse_srt_timestamp_at(bytes, 0u64, true)?
+    if end_pos != bytes.len() {
+        fail .InvalidTimestamp { at: end_pos }
+    }
+    ts
+}
+
+/// Parse an entire lenient SubRip timestamp from a `str`. Zero heap allocations.
+pub fn parse_srt_timestamp_lenient(s: str) -> Timestamp fails { SubtitleError } {
+    parse_srt_timestamp_lenient_bytes(s)?
+}
+
+// --- Zero-Allocation ASS / SSA Timestamp Parsers ---
+
+/// Parse an ASS/SSA timestamp (`H:MM:SS.cc`, centiseconds `× 10 ms` exact) starting at byte offset `pos`.
+/// Accepts 1 or more hour digits (`0:00:01.25`, `12:34:56.78`). Zero heap allocations.
+pub fn parse_ass_timestamp_at(bytes: [u8], pos: u64) -> (Timestamp, u64) fails { SubtitleError } {
+    let n: u64 = bytes.len()
+    let (hours, _h_digits, after_h) = parse_digits_u64(bytes, pos, 1u64)?
+    if after_h >= n || bytes[after_h] != 58u8 {
+        fail .InvalidTimestamp { at: after_h }
+    }
+    let p_min: u64 = after_h + 1u64
+    let minutes: u64 = parse_two_digits(bytes, p_min)?
+    let colon2: u64 = p_min + 2u64
+    if colon2 >= n || bytes[colon2] != 58u8 {
+        fail .InvalidTimestamp { at: colon2 }
+    }
+    let p_sec: u64 = colon2 + 1u64
+    let seconds: u64 = parse_two_digits(bytes, p_sec)?
+    let dot_pos: u64 = p_sec + 2u64
+    if dot_pos >= n || bytes[dot_pos] != 46u8 {
+        fail .InvalidTimestamp { at: dot_pos }
+    }
+    let centis: u64 = parse_two_digits(bytes, dot_pos + 1u64)?
+    let ts: Timestamp = compose_timestamp_at(hours, minutes, seconds, centis * 10u64, pos)?
+    (ts, dot_pos + 3u64)
+}
+
+/// Parse an entire ASS/SSA timestamp (`H:MM:SS.cc`) from raw bytes. Zero heap allocations.
+pub fn parse_ass_timestamp_bytes(bytes: [u8]) -> Timestamp fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .InvalidTimestamp { at: 0u64 }
+    }
+    let (ts, end_pos) = parse_ass_timestamp_at(bytes, 0u64)?
+    if end_pos != bytes.len() {
+        fail .InvalidTimestamp { at: end_pos }
+    }
+    ts
+}
+
+/// Parse an entire ASS/SSA timestamp (`H:MM:SS.cc`) from a `str`.
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn parse_ass_timestamp(s: str) -> Timestamp fails { SubtitleError } {
+    parse_ass_timestamp_bytes(s)?
+}
+
+// --- Zero-Allocation Timestamp Validators ---
+
+/// Return `true` iff `s` is a valid W3C WebVTT timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`).
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_vtt_timestamp(s: str) -> bool {
+    let r: Result<Timestamp, SubtitleError> = try parse_vtt_timestamp_bytes(s)
+    r.is_ok()
+}
+
+/// Return `true` iff `s` is a valid strict SubRip timestamp (`HH:MM:SS,mmm`).
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_srt_timestamp(s: str) -> bool {
+    let r: Result<Timestamp, SubtitleError> = try parse_srt_timestamp_bytes(s)
+    r.is_ok()
+}
+
+/// Return `true` iff `s` is a valid lenient SubRip timestamp.
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_srt_timestamp_lenient(s: str) -> bool {
+    let r: Result<Timestamp, SubtitleError> = try parse_srt_timestamp_lenient_bytes(s)
+    r.is_ok()
+}
+
+/// Return `true` iff `s` is a valid ASS/SSA timestamp (`H:MM:SS.cc`).
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_ass_timestamp(s: str) -> bool {
+    let r: Result<Timestamp, SubtitleError> = try parse_ass_timestamp_bytes(s)
+    r.is_ok()
+}
+
+/// Return `true` iff `s` is a valid WebVTT, strict SubRip, or ASS/SSA timestamp.
+/// Verified zero-allocation under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_timestamp(s: str) -> bool {
+    is_valid_vtt_timestamp(s) || is_valid_srt_timestamp(s) || is_valid_ass_timestamp(s)
+}
+
+// --- Canonical Timestamp Formatters ---
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_three_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+/// Append a canonical WebVTT timestamp (`HH:MM:SS.mmm`) into `out`.
+pub fn push_vtt_timestamp(mut out: std.bytes.Bytes, t: Timestamp) {
+    let h: u64 = t.hours()
+    if h < 10u64 {
+        out.push_byte(48u8)
+        out.push_byte((48u64 + h).to_u8())
+    } else {
+        out.push_u64(h)
+    }
+    out.push_byte(58u8)
+    push_two_digits(mut out, t.minutes())
+    out.push_byte(58u8)
+    push_two_digits(mut out, t.seconds())
+    out.push_byte(46u8)
+    push_three_digits(mut out, t.millis())
+}
+
+/// Append a compact WebVTT timestamp (`MM:SS.mmm` when `hours == 0`, else `HH:MM:SS.mmm`) into `out`.
+pub fn push_vtt_timestamp_short(mut out: std.bytes.Bytes, t: Timestamp) {
+    let h: u64 = t.hours()
+    if h > 0u64 {
+        if h < 10u64 {
+            out.push_byte(48u8)
+            out.push_byte((48u64 + h).to_u8())
+        } else {
+            out.push_u64(h)
+        }
+        out.push_byte(58u8)
+    }
+    push_two_digits(mut out, t.minutes())
+    out.push_byte(58u8)
+    push_two_digits(mut out, t.seconds())
+    out.push_byte(46u8)
+    push_three_digits(mut out, t.millis())
+}
+
+/// Append a canonical SubRip timestamp (`HH:MM:SS,mmm`) into `out`.
+pub fn push_srt_timestamp(mut out: std.bytes.Bytes, t: Timestamp) {
+    let h: u64 = t.hours()
+    if h < 10u64 {
+        out.push_byte(48u8)
+        out.push_byte((48u64 + h).to_u8())
+    } else {
+        out.push_u64(h)
+    }
+    out.push_byte(58u8)
+    push_two_digits(mut out, t.minutes())
+    out.push_byte(58u8)
+    push_two_digits(mut out, t.seconds())
+    out.push_byte(44u8)
+    push_three_digits(mut out, t.millis())
+}
+
+/// Append a canonical ASS/SSA timestamp (`H:MM:SS.cc`, rounded half-up to nearest 10 ms) into `out`.
+pub fn push_ass_timestamp(mut out: std.bytes.Bytes, t: Timestamp) {
+    let total_cs: u64 = if t.ms <= std.u64.MAX - 5u64 {
+        (t.ms + 5u64) / 10u64
+    } else {
+        t.ms / 10u64 + 1u64
+    }
+    let cs: u64 = total_cs % 100u64
+    let total_secs: u64 = total_cs / 100u64
+    let secs: u64 = total_secs % 60u64
+    let total_mins: u64 = total_secs / 60u64
+    let mins: u64 = total_mins % 60u64
+    let hours: u64 = total_mins / 60u64
+
+    out.push_u64(hours)
+    out.push_byte(58u8)
+    push_two_digits(mut out, mins)
+    out.push_byte(58u8)
+    push_two_digits(mut out, secs)
+    out.push_byte(46u8)
+    push_two_digits(mut out, cs)
+}
+
+/// Format `t` as a canonical WebVTT timestamp (`HH:MM:SS.mmm`).
+pub fn Timestamp.format_vtt(t: Timestamp) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_vtt_timestamp(mut out, t)
+    out.to_str() ?? "00:00:00.000"
+}
+
+/// Format `t` as a short WebVTT timestamp (`MM:SS.mmm` if `< 1 hour`, else `HH:MM:SS.mmm`).
+pub fn Timestamp.format_vtt_short(t: Timestamp) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_vtt_timestamp_short(mut out, t)
+    out.to_str() ?? "00:00.000"
+}
+
+/// Format `t` as a canonical SubRip timestamp (`HH:MM:SS,mmm`).
+pub fn Timestamp.format_srt(t: Timestamp) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_srt_timestamp(mut out, t)
+    out.to_str() ?? "00:00:00,000"
+}
+
+/// Format `t` as a canonical ASS/SSA timestamp (`H:MM:SS.cc`).
+pub fn Timestamp.format_ass(t: Timestamp) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_ass_timestamp(mut out, t)
+    out.to_str() ?? "0:00:00.00"
+}

@@ -1,0 +1,942 @@
+/// Unified subtitle data model (`SubtitleTrack`, `Cue`, `CueSettings`, `TextSpan`,
+/// `StyleBlock`, `RegionBlock`, `NoteBlock`, `TrackMetadata`) shared across WebVTT,
+/// SubRip (.srt), and SubStation Alpha (.ass/.ssa v4+).
+namespace vtt_srt
+
+/// Supported subtitle container formats.
+@derive(Copy, Eq, Show)
+pub enum SubtitleFormat {
+    /// W3C WebVTT (`.vtt`).
+    WebVtt,
+    /// SubRip (`.srt`).
+    Srt,
+    /// SubStation Alpha / Advanced SubStation Alpha (`.ass` / `.ssa` v4+).
+    Ass,
+    /// Unrecognized or uninitialized format.
+    Unknown,
+}
+
+/// Return a lowercase canonical format identifier string (`"webvtt"`, `"srt"`, `"ass"`, `"unknown"`).
+pub fn SubtitleFormat.name(fmt: SubtitleFormat) -> str {
+    match fmt {
+        .WebVtt => "webvtt",
+        .Srt => "srt",
+        .Ass => "ass",
+        .Unknown => "unknown",
+    }
+}
+
+/// W3C WebVTT `vertical` cue setting direction.
+@derive(Copy, Eq, Show)
+pub enum VerticalDirection {
+    /// Vertical text growing right-to-left (`vertical:rl`).
+    Rl,
+    /// Vertical text growing left-to-right (`vertical:lr`).
+    Lr,
+}
+
+/// Format `VerticalDirection` as its WebVTT keyword (`"rl"` or `"lr"`).
+pub fn VerticalDirection.as_vtt(v: VerticalDirection) -> str {
+    match v {
+        .Rl => "rl",
+        .Lr => "lr",
+    }
+}
+
+/// W3C WebVTT `align` cue setting.
+@derive(Copy, Eq, Show)
+pub enum CueAlign {
+    /// `align:start`
+    Start,
+    /// `align:center`
+    Center,
+    /// `align:end`
+    End,
+    /// `align:left`
+    Left,
+    /// `align:right`
+    Right,
+}
+
+/// Format `CueAlign` as its WebVTT keyword.
+pub fn CueAlign.as_vtt(a: CueAlign) -> str {
+    match a {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+/// W3C WebVTT optional alignment suffix on the `line` cue setting (`line:50%,center`).
+@derive(Copy, Eq, Show)
+pub enum LineAlignment {
+    /// `start`
+    Start,
+    /// `center`
+    Center,
+    /// `end`
+    End,
+}
+
+/// Format `LineAlignment` as its WebVTT keyword.
+pub fn LineAlignment.as_vtt(a: LineAlignment) -> str {
+    match a {
+        .Start => "start",
+        .Center => "center",
+        .End => "end",
+    }
+}
+
+/// W3C WebVTT optional alignment suffix on the `position` cue setting (`position:50%,line-left`).
+@derive(Copy, Eq, Show)
+pub enum PositionAlignment {
+    /// `line-left`
+    LineLeft,
+    /// `center`
+    Center,
+    /// `line-right`
+    LineRight,
+    /// `auto`
+    Auto,
+}
+
+/// Format `PositionAlignment` as its WebVTT keyword.
+pub fn PositionAlignment.as_vtt(a: PositionAlignment) -> str {
+    match a {
+        .LineLeft => "line-left",
+        .Center => "center",
+        .LineRight => "line-right",
+        .Auto => "auto",
+    }
+}
+
+/// W3C WebVTT `line` value (either a percentage `0..=100`, a signed line number, or `auto`).
+@derive(Copy, Eq, Show)
+pub enum LineValue {
+    /// Percentage from the top/start of the viewport (`0.0..=100.0`).
+    Percent(f64),
+    /// Signed snap-to-lines number (e.g. `0`, `-1`, `-2`).
+    Number(i64),
+    /// Automatic positioning (`line:auto`).
+    Auto,
+}
+
+/// W3C WebVTT `line` cue setting.
+@derive(Copy, Eq, Show)
+pub struct LineSetting {
+    /// Percentage, line number, or `auto`.
+    pub value: LineValue,
+    /// Optional line alignment (`start`, `center`, `end`).
+    pub align: Option<LineAlignment>,
+}
+
+/// W3C WebVTT `position` cue setting.
+@derive(Copy, Eq, Show)
+pub struct PositionSetting {
+    /// Percentage position (`0.0..=100.0`).
+    pub value: f64,
+    /// Optional position alignment (`line-left`, `center`, `line-right`, `auto`).
+    pub align: Option<PositionAlignment>,
+}
+
+/// Optional SubRip display bounding box (`X1:.. X2:.. Y1:.. Y2:..`) on an `.srt` timing line.
+@derive(Copy, Eq, Show)
+pub struct SrtCoords {
+    /// Left X coordinate.
+    pub x1: i64,
+    /// Right X coordinate.
+    pub x2: i64,
+    /// Top Y coordinate.
+    pub y1: i64,
+    /// Bottom Y coordinate.
+    pub y2: i64,
+}
+
+/// Positioning and layout settings attached to a `Cue`.
+/// Covers all six W3C WebVTT cue settings (`vertical`, `line`, `position`, `size`, `align`, `region`)
+/// plus optional SubRip coordinate boxes.
+@derive(Eq, Show)
+pub struct CueSettings {
+    /// `vertical:rl` or `vertical:lr`.
+    pub vertical: Option<VerticalDirection>,
+    /// `line:<pct%|number|auto>[,start|center|end]`.
+    pub line: Option<LineSetting>,
+    /// `position:<pct%>[,line-left|center|line-right|auto]`.
+    pub position: Option<PositionSetting>,
+    /// `size:<pct%>` (`0.0..=100.0`).
+    pub size: Option<f64>,
+    /// `align:start|center|end|left|right`.
+    pub align: Option<CueAlign>,
+    /// `region:<id>` referencing a `RegionBlock`.
+    pub r#region: Option<str>,
+    /// Optional SubRip coordinate box (`X1:.. X2:.. Y1:.. Y2:..`).
+    pub srt_coords: Option<SrtCoords>,
+}
+
+/// Construct empty `CueSettings` with all fields set to `.None`.
+pub fn CueSettings.empty() -> CueSettings {
+    CueSettings {
+        vertical: .None,
+        line: .None,
+        position: .None,
+        size: .None,
+        align: .None,
+        r#region: .None,
+        srt_coords: .None,
+    }
+}
+
+/// Return `true` if no W3C WebVTT cue setting is populated.
+pub fn CueSettings.is_vtt_empty(s: CueSettings) -> bool {
+    s.vertical.is_none()
+        && s.line.is_none()
+        && s.position.is_none()
+        && s.size.is_none()
+        && s.align.is_none()
+        && s.r#region.is_none()
+}
+
+/// Return `true` if no cue setting (WebVTT or SubRip) is populated.
+pub fn CueSettings.is_empty(s: CueSettings) -> bool {
+    s.is_vtt_empty() && s.srt_coords.is_none()
+}
+
+// --- ASS/SSA Color & Style Definitions ---
+
+/// ASS/SSA color encoded as `&HAABBGGRR` (`a == 0x00` is fully opaque, `a == 0xFF` is fully transparent).
+@derive(Copy, Eq, Show)
+pub struct AssColor {
+    /// Alpha channel (`0x00` opaque .. `0xFF` transparent).
+    pub a: u8,
+    /// Blue channel (`0x00..=0xFF`).
+    pub b: u8,
+    /// Green channel (`0x00..=0xFF`).
+    pub g: u8,
+    /// Red channel (`0x00..=0xFF`).
+    pub r: u8,
+}
+
+/// Construct an `AssColor` from `(a, b, g, r)`.
+pub fn AssColor.new(a: u8, b: u8, g: u8, r: u8) -> AssColor {
+    AssColor { a, b, g, r }
+}
+
+/// Construct an opaque white `AssColor` (`&H00FFFFFF`).
+pub fn AssColor.white() -> AssColor {
+    AssColor { a: 0u8, b: 255u8, g: 255u8, r: 255u8 }
+}
+
+/// Construct an opaque black `AssColor` (`&H00000000`).
+pub fn AssColor.black() -> AssColor {
+    AssColor { a: 0u8, b: 0u8, g: 0u8, r: 0u8 }
+}
+
+/// Construct an opaque red `AssColor` (`&H000000FF`).
+pub fn AssColor.red() -> AssColor {
+    AssColor { a: 0u8, b: 0u8, g: 0u8, r: 255u8 }
+}
+
+/// Parse an ASS/SSA color (`&HAABBGGRR`, `&HBBGGRR`, optional trailing `&`, or legacy decimal integer).
+pub fn AssColor.parse(raw: str) -> AssColor fails { SubtitleError } {
+    let s: view str = std.text.trim_view(raw)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .InvalidAssLine { line: 0u64 }
+    }
+    if n >= 2u64 && bytes[0u64] == 38u8 && (bytes[1u64] == 72u8 || bytes[1u64] == 104u8) {
+        let end: u64 = if bytes[n - 1u64] == 38u8 { n - 1u64 } else { n }
+        let hex_len: u64 = end - 2u64
+        if hex_len == 0u64 || hex_len > 8u64 {
+            fail .InvalidAssLine { line: 0u64 }
+        }
+        let val: u64 = 0u64
+        for i in 2u64..end {
+            let d: u64 = hex_digit_value(bytes[i])?
+            val = (val << 4u64) | d
+        }
+        let a: u8 = ((val >> 24u64) & 255u64).to_u8()
+        let b: u8 = ((val >> 16u64) & 255u64).to_u8()
+        let g: u8 = ((val >> 8u64) & 255u64).to_u8()
+        let r: u8 = (val & 255u64).to_u8()
+        AssColor { a, b, g, r }
+    } else {
+        // Legacy SSA decimal color integer (0xAABBGGRR).
+        let iv: i64 = try {
+            std.text.parse_i64(s)?
+        } catch {
+            _ => fail .InvalidAssLine { line: 0u64 },
+        }
+        let u: u64 = iv.to_u64() & 0xFFFF_FFFFu64
+        AssColor {
+            a: ((u >> 24u64) & 255u64).to_u8(),
+            b: ((u >> 16u64) & 255u64).to_u8(),
+            g: ((u >> 8u64) & 255u64).to_u8(),
+            r: (u & 255u64).to_u8(),
+        }
+    }
+}
+
+/// Format an `AssColor` canonically as `&HAABBGGRR` (uppercase hex).
+pub fn AssColor.format(c: AssColor) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+    out.push_str("&H")
+    push_hex_u8(mut out, c.a)
+    push_hex_u8(mut out, c.b)
+    push_hex_u8(mut out, c.g)
+    push_hex_u8(mut out, c.r)
+    out.to_str() ?? "&H00FFFFFF"
+}
+
+/// Structured ASS v4+ `[V4+ Styles]` style entry.
+@derive(Eq, Show)
+pub struct AssStyle {
+    /// Style name referenced by `Dialogue:` lines (default `"Default"`).
+    pub name: str,
+    /// Font family name (default `"Arial"`).
+    pub fontname: str,
+    /// Font point size (default `20.0`).
+    pub fontsize: f64,
+    /// Primary fill color (`&HAABBGGRR`).
+    pub primary_colour: AssColor,
+    /// Secondary karaoke fill color (`&HAABBGGRR`).
+    pub secondary_colour: AssColor,
+    /// Outline border color (`&HAABBGGRR`).
+    pub outline_colour: AssColor,
+    /// Shadow / opaque box background color (`&HAABBGGRR`).
+    pub back_colour: AssColor,
+    /// Bold flag (`-1` when true in ASS).
+    pub bold: bool,
+    /// Italic flag.
+    pub italic: bool,
+    /// Underline flag.
+    pub underline: bool,
+    /// Strikeout flag.
+    pub strikeout: bool,
+    /// Horizontal scale percentage (default `100.0`).
+    pub scale_x: f64,
+    /// Vertical scale percentage (default `100.0`).
+    pub scale_y: f64,
+    /// Inter-character spacing in pixels (default `0.0`).
+    pub spacing: f64,
+    /// Z-axis rotation in degrees (default `0.0`).
+    pub angle: f64,
+    /// Border style (`1` = outline + drop shadow, `3` = opaque box).
+    pub border_style: i64,
+    /// Outline thickness in pixels (default `2.0`).
+    pub outline: f64,
+    /// Drop shadow depth in pixels (default `2.0`).
+    pub shadow: f64,
+    /// Numpad alignment `1..=9` (default `2` = bottom-center).
+    pub alignment: i64,
+    /// Left margin in script pixels (default `10`).
+    pub margin_l: i64,
+    /// Right margin in script pixels (default `10`).
+    pub margin_r: i64,
+    /// Vertical margin in script pixels (default `10`).
+    pub margin_v: i64,
+    /// Font character encoding ID (default `1`).
+    pub encoding: i64,
+}
+
+/// Construct the standard ASS v4+ `Default` style suitable for MPV/FFmpeg/libass.
+pub fn AssStyle.default_style() -> AssStyle {
+    AssStyle {
+        name: "Default",
+        fontname: "Arial",
+        fontsize: 20.0,
+        primary_colour: AssColor.white(),
+        secondary_colour: AssColor.red(),
+        outline_colour: AssColor.black(),
+        back_colour: AssColor.black(),
+        bold: false,
+        italic: false,
+        underline: false,
+        strikeout: false,
+        scale_x: 100.0,
+        scale_y: 100.0,
+        spacing: 0.0,
+        angle: 0.0,
+        border_style: 1i64,
+        outline: 2.0,
+        shadow: 2.0,
+        alignment: 2i64,
+        margin_l: 10i64,
+        margin_r: 10i64,
+        margin_v: 10i64,
+        encoding: 1i64,
+    }
+}
+
+/// A style definition belonging to a `SubtitleTrack` — either a WebVTT `STYLE` CSS block or an ASS v4+ style.
+@derive(Eq, Show)
+pub enum StyleBlock {
+    /// Raw CSS body from a WebVTT `STYLE` block.
+    VttCss(str),
+    /// Structured ASS v4+ `[V4+ Styles]` entry.
+    Ass(AssStyle),
+}
+
+// --- W3C WebVTT Region & Note Definitions ---
+
+/// Two-dimensional percentage anchor point (`x%,y%`) used by WebVTT `REGION` blocks.
+@derive(Copy, Eq, Show)
+pub struct AnchorPoint {
+    /// Horizontal anchor percentage (`0.0..=100.0`).
+    pub x_pct: f64,
+    /// Vertical anchor percentage (`0.0..=100.0`).
+    pub y_pct: f64,
+}
+
+/// WebVTT `REGION` scrolling behavior.
+@derive(Copy, Eq, Show)
+pub enum RegionScroll {
+    /// No automatic scrolling.
+    None,
+    /// Roll-up scrolling (`scroll:up`).
+    Up,
+}
+
+/// W3C WebVTT `REGION` block definition.
+@derive(Eq, Show)
+pub struct RegionBlock {
+    /// Region identifier (`id:...`).
+    pub id: str,
+    /// Region width percentage (`width:...%`, default `100.0`).
+    pub width_pct: f64,
+    /// Number of cue lines (`lines:...`, default `3`).
+    pub lines: u64,
+    /// Region anchor point (`regionanchor:x%,y%`, default `(0.0, 100.0)`).
+    pub region_anchor: AnchorPoint,
+    /// Viewport anchor point (`viewportanchor:x%,y%`, default `(0.0, 100.0)`).
+    pub viewport_anchor: AnchorPoint,
+    /// Scroll mode (`scroll:up` or none).
+    pub scroll: RegionScroll,
+}
+
+/// Construct a `RegionBlock` with W3C WebVTT specification defaults.
+pub fn RegionBlock.new(id: str) -> RegionBlock {
+    RegionBlock {
+        id: id.clone(),
+        width_pct: 100.0,
+        lines: 3u64,
+        region_anchor: AnchorPoint { x_pct: 0.0, y_pct: 100.0 },
+        viewport_anchor: AnchorPoint { x_pct: 0.0, y_pct: 100.0 },
+        scroll: .None,
+    }
+}
+
+/// Comment block (`NOTE` in WebVTT or `Comment:` event in ASS).
+@derive(Eq, Show)
+pub struct NoteBlock {
+    /// Comment text body.
+    pub text: str,
+    /// Optional 0-based cue index before which this note appeared in the source stream.
+    pub before_cue: Option<u64>,
+    /// Optional ASS `Comment:` event start timestamp.
+    pub start: Option<Timestamp>,
+    /// Optional ASS `Comment:` event end timestamp.
+    pub end: Option<Timestamp>,
+    /// Optional ASS `Comment:` event style name.
+    pub style_name: Option<str>,
+    /// Optional ASS `Comment:` event speaker / `Name`.
+    pub speaker: Option<str>,
+}
+
+/// Construct a plain comment `NoteBlock` with no timing metadata.
+pub fn NoteBlock.new(text: str) -> NoteBlock {
+    NoteBlock {
+        text: text.clone(),
+        before_cue: .None,
+        start: .None,
+        end: .None,
+        style_name: .None,
+        speaker: .None,
+    }
+}
+
+/// Track-level metadata (WebVTT header title/metadata and ASS `[Script Info]` fields).
+@derive(Eq, Show)
+pub struct TrackMetadata {
+    /// Source subtitle format.
+    pub source_format: SubtitleFormat,
+    /// Optional title (WebVTT header title after `WEBVTT `, or ASS `Title:`).
+    pub title: Option<str>,
+    /// ASS `ScriptType:` (typically `"v4.00+"`).
+    pub script_type: Option<str>,
+    /// ASS `PlayResX:`.
+    pub play_res_x: Option<u64>,
+    /// ASS `PlayResY:`.
+    pub play_res_y: Option<u64>,
+    /// ASS `WrapStyle:`.
+    pub wrap_style: Option<i64>,
+    /// ASS `ScaledBorderAndShadow:`.
+    pub scaled_border_and_shadow: Option<str>,
+    /// Additional ordered `(key, value)` header entries (e.g. `Kind: captions`, `Language: en`).
+    pub extra: Vec<(str, str)>,
+}
+
+/// Construct empty `TrackMetadata` tagged with `source_format`.
+pub fn TrackMetadata.new(source_format: SubtitleFormat) -> TrackMetadata {
+    TrackMetadata {
+        source_format,
+        title: .None,
+        script_type: .None,
+        play_res_x: .None,
+        play_res_y: .None,
+        wrap_style: .None,
+        scaled_border_and_shadow: .None,
+        extra: Vec.new<(str, str)>(),
+    }
+}
+
+// --- Rich Inline Spans & Cues ---
+
+/// Rich inline text span inside a subtitle `Cue`.
+@derive(Eq, Show)
+pub enum TextSpan {
+    /// Plain decoded UTF-8 text (line breaks normalized to `\n`).
+    Text(str),
+    /// Bold (`<b>...</b>` or `{\b1}...{\b0}`).
+    Bold(Vec<TextSpan>),
+    /// Italic (`<i>...</i>` or `{\i1}...{\i0}`).
+    Italic(Vec<TextSpan>),
+    /// Underline (`<u>...</u>` or `{\u1}...{\u0}`).
+    Underline(Vec<TextSpan>),
+    /// Strikethrough (`<s>...</s>` or `{\s1}...{\s0}`).
+    Strike(Vec<TextSpan>),
+    /// WebVTT class span (`<c.cls1.cls2>...</c>`).
+    Class { pub classes: Vec<str>, pub children: Vec<TextSpan> },
+    /// WebVTT voice span (`<v.cls Speaker>...</v>`).
+    Voice { pub speaker: str, pub classes: Vec<str>, pub children: Vec<TextSpan> },
+    /// WebVTT language span (`<lang.cls pt-BR>...</lang>`).
+    Lang { pub lang: str, pub classes: Vec<str>, pub children: Vec<TextSpan> },
+    /// WebVTT ruby container (`<ruby>...</ruby>`).
+    Ruby(Vec<TextSpan>),
+    /// WebVTT ruby annotation text (`<rt>...</rt>`).
+    RubyText(Vec<TextSpan>),
+    /// SubRip `<font color="...">...</font>` span.
+    FontColor { pub color: str, pub children: Vec<TextSpan> },
+    /// WebVTT inline karaoke timestamp (`<00:01:02.500>`).
+    InlineTimestamp(Timestamp),
+    /// Preserved ASS inline override block (e.g. `{\an8}`, `{\pos(320,240)}`, `{\fs24}`).
+    AssOverride(str),
+}
+
+/// Append the plain unstyled text of `spans` into `out` (omitting ruby annotations `<rt>`,
+/// inline timestamps, and ASS override tags).
+pub fn push_spans_plain_text(mut out: std.bytes.Bytes, spans: Vec<TextSpan>) {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .Text(s) => out.push_str(s),
+                .Bold(ch) => push_spans_plain_text(mut out, ch),
+                .Italic(ch) => push_spans_plain_text(mut out, ch),
+                .Underline(ch) => push_spans_plain_text(mut out, ch),
+                .Strike(ch) => push_spans_plain_text(mut out, ch),
+                .Class { children, .. } => push_spans_plain_text(mut out, children),
+                .Voice { children, .. } => push_spans_plain_text(mut out, children),
+                .Lang { children, .. } => push_spans_plain_text(mut out, children),
+                .Ruby(ch) => push_spans_plain_text(mut out, ch),
+                .RubyText(_) => {},
+                .FontColor { children, .. } => push_spans_plain_text(mut out, children),
+                .InlineTimestamp(_) => {},
+                .AssOverride(_) => {},
+            }
+        }
+    }
+}
+
+/// Extract plain unstyled text from `spans`.
+pub fn spans_plain_text(spans: Vec<TextSpan>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_spans_plain_text(mut out, spans)
+    out.to_str() ?? ""
+}
+
+/// A single timed subtitle cue in the unified model.
+@derive(Eq, Show)
+pub struct Cue {
+    /// Optional cue identifier (WebVTT Cue ID or SubRip sequence label).
+    pub id: Option<str>,
+    /// Inclusive start timestamp.
+    pub start: Timestamp,
+    /// Exclusive end timestamp.
+    pub end: Timestamp,
+    /// Layout / positioning settings (W3C WebVTT settings and optional SRT coords).
+    pub settings: CueSettings,
+    /// Style name (ASS `Style` column, e.g. `"Default"`).
+    pub style_name: Option<str>,
+    /// Speaker name (WebVTT `<v Speaker>` or ASS `Name` column).
+    pub speaker: Option<str>,
+    /// ASS rendering layer (default `0`).
+    pub layer: i64,
+    /// ASS per-event left margin override (`0` = use style default).
+    pub margin_l: i64,
+    /// ASS per-event right margin override (`0` = use style default).
+    pub margin_r: i64,
+    /// ASS per-event vertical margin override (`0` = use style default).
+    pub margin_v: i64,
+    /// Optional ASS `Effect` field.
+    pub effect: Option<str>,
+    /// Structured inline payload spans.
+    pub spans: Vec<TextSpan>,
+}
+
+/// Construct a plain-text `Cue` with default settings.
+pub fn Cue.new(start: Timestamp, end: Timestamp, text: str) -> Cue {
+    let spans: Vec<TextSpan> = Vec.new<TextSpan>()
+    if !text.is_empty() {
+        spans.push(.Text(text.clone()))
+    }
+    Cue {
+        id: .None,
+        start,
+        end,
+        settings: CueSettings.empty(),
+        style_name: .None,
+        speaker: .None,
+        layer: 0i64,
+        margin_l: 0i64,
+        margin_r: 0i64,
+        margin_v: 0i64,
+        effect: .None,
+        spans,
+    }
+}
+
+/// Construct a `Cue` from pre-built `spans`.
+pub fn Cue.from_spans(start: Timestamp, end: Timestamp, move spans: Vec<TextSpan>) -> Cue {
+    Cue {
+        id: .None,
+        start,
+        end,
+        settings: CueSettings.empty(),
+        style_name: .None,
+        speaker: .None,
+        layer: 0i64,
+        margin_l: 0i64,
+        margin_r: 0i64,
+        margin_v: 0i64,
+        effect: .None,
+        spans,
+    }
+}
+
+/// Extract the plain unstyled text of `cue`.
+pub fn Cue.plain_text(cue: Cue) -> str {
+    spans_plain_text(cue.spans)
+}
+
+/// Return cue duration in milliseconds (`0` if `end <= start`).
+pub fn Cue.duration_ms(cue: Cue) -> u64 {
+    cue.end.duration_since(cue.start)
+}
+
+/// Count the number of visual lines in `cue.plain_text()`.
+pub fn Cue.line_count(cue: Cue) -> u64 {
+    let txt: str = cue.plain_text()
+    if txt.is_empty() {
+        return 0u64
+    }
+    let b: [u8] = txt
+    let lines: u64 = 1u64
+    for i in 0u64..b.len() {
+        if b[i] == 10u8 {
+            lines += 1u64
+        }
+    }
+    lines
+}
+
+/// Unified subtitle track representing a parsed WebVTT, SubRip, or ASS/SSA document.
+@derive(Eq, Show)
+pub struct SubtitleTrack {
+    /// Ordered list of timed subtitle cues.
+    pub cues: Vec<Cue>,
+    /// WebVTT `STYLE` CSS blocks and/or ASS `[V4+ Styles]` definitions.
+    pub styles: Vec<StyleBlock>,
+    /// W3C WebVTT `REGION` blocks.
+    pub regions: Vec<RegionBlock>,
+    /// WebVTT `NOTE` blocks and/or ASS `Comment:` events.
+    pub notes: Vec<NoteBlock>,
+    /// Track-level metadata and script info.
+    pub metadata: TrackMetadata,
+}
+
+/// Construct an empty `SubtitleTrack`.
+pub fn SubtitleTrack.new() -> SubtitleTrack {
+    SubtitleTrack {
+        cues: Vec.new<Cue>(),
+        styles: Vec.new<StyleBlock>(),
+        regions: Vec.new<RegionBlock>(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: TrackMetadata.new(.Unknown),
+    }
+}
+
+/// Construct an empty `SubtitleTrack` tagged with `source_format`.
+pub fn SubtitleTrack.with_format(source_format: SubtitleFormat) -> SubtitleTrack {
+    SubtitleTrack {
+        cues: Vec.new<Cue>(),
+        styles: Vec.new<StyleBlock>(),
+        regions: Vec.new<RegionBlock>(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: TrackMetadata.new(source_format),
+    }
+}
+
+/// Return the number of cues in `track`.
+pub fn SubtitleTrack.cue_count(track: SubtitleTrack) -> u64 {
+    track.cues.len()
+}
+
+// --- Shared Internal Byte, ASCII & Formatting Utilities ---
+
+@inline
+priv fn is_ascii_space_or_tab(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_starts_with_ignore_case(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(hay[i]) != ascii_lower_byte(prefix[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_digit_value(b: u8) -> u64 fails { SubtitleError } {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_u64()
+    } else {
+        fail .InvalidAssLine { line: 0u64 }
+    }
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push_byte(hex[((v >> 4u8) & 15u8).to_u64()])
+    out.push_byte(hex[(v & 15u8).to_u64()])
+}
+
+/// Strip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) from the start of a byte slice and return start offset.
+priv fn strip_utf8_bom_offset(bytes: [u8]) -> u64 {
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+/// Decode raw UTF-8 bytes into an owned `str`, failing with `SubtitleError.InvalidUtf8`.
+priv fn decode_utf8_bytes(bytes: [u8]) -> str fails { SubtitleError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Split `src` into logical lines `(start_byte, end_byte, line_number_1based)` handling `\r\n`, `\n`, and `\r`,
+/// starting after any optional UTF-8 BOM.
+@derive(Copy, Eq, Show)
+priv struct LineSpan {
+    start: u64,
+    end: u64,
+    line_no: u64,
+}
+
+priv fn split_lines_spans(bytes: [u8]) -> Vec<LineSpan> {
+    let n: u64 = bytes.len()
+    let i: u64 = strip_utf8_bom_offset(bytes)
+    let out: Vec<LineSpan> = Vec.new<LineSpan>()
+    let line_no: u64 = 1u64
+    let line_start: u64 = i
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 13u8 {
+            out.push(LineSpan { start: line_start, end: i, line_no })
+            if i + 1u64 < n && bytes[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            line_no += 1u64
+            line_start = i
+        } else if b == 10u8 {
+            out.push(LineSpan { start: line_start, end: i, line_no })
+            i += 1u64
+            line_no += 1u64
+            line_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if line_start < n {
+        out.push(LineSpan { start: line_start, end: n, line_no })
+    }
+    out
+}
+
+/// Trim ASCII horizontal whitespace (`' '` and `'\t'`) from both ends of `bytes[start..end]`.
+priv fn trim_ht_bounds(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_ascii_space_or_tab(bytes[s]) {
+        s += 1u64
+    }
+    while e > s && is_ascii_space_or_tab(bytes[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Return `true` iff `bytes[start..end]` contains only ASCII spaces and tabs (or is empty).
+priv fn is_blank_range(bytes: [u8], start: u64, end: u64) -> bool {
+    let (s, e) = trim_ht_bounds(bytes, start, end)
+    s == e
+}
+
+/// Find the first index of ASCII `-->` within `bytes[start..end]`, or `.None`.
+priv fn find_arrow_in(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if end < start + 3u64 { return .None }
+    let limit: u64 = end - 2u64
+    for i in start..limit {
+        if bytes[i] == 45u8 && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 62u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Copy valid UTF-8 subslice `bytes[start..end]` into an owned `str`.
+priv fn owned_slice_str(bytes: [u8], start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bytes[start..end])
+    out.to_str() ?? ""
+}
+
+/// Format an `f64` cleanly without trailing `.0` for exact integers (e.g. `50.0` -> `"50"`, `50.5` -> `"50.5"`).
+priv fn push_clean_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_byte(48u8)
+        return
+    }
+    if v >= -9_007_199_254_740_992.0 && v <= 9_007_199_254_740_992.0 {
+        let iv: i64 = v.to_i64()
+        if iv.to_f64() == v {
+            out.push_i64(iv)
+            return
+        }
+    }
+    let s: str = std.text.show<f64>(v)
+    out.push_str(s)
+}
+
+/// Parse a finite percentage `<num>%` (`0.0..=100.0`) from `bytes[start..end]`.
+priv fn parse_percent_range(bytes: [u8], start: u64, end: u64, line: u64) -> f64 fails { SubtitleError } {
+    if end <= start + 1u64 || bytes[end - 1u64] != 37u8 {
+        fail .InvalidCueSetting { line }
+    }
+    let num_slice: [u8] = bytes[start..(end - 1u64)]
+    // Reject leading '+'/'-' or whitespace inside percentage token per WebVTT spec.
+    if num_slice.len() == 0u64 || !is_ascii_digit(num_slice[0u64]) {
+        fail .InvalidCueSetting { line }
+    }
+    let val: f64 = try {
+        std.num.parse_f64_bytes(num_slice)?
+    } catch {
+        _ => fail .InvalidCueSetting { line },
+    }
+    if !std.f64.is_finite(val) || val < 0.0 || val > 100.0 {
+        fail .InvalidCueSetting { line }
+    }
+    val
+}
+
+/// Extract the first speaker name from a `Voice` span in `spans`, if present.
+priv fn find_first_voice_speaker(spans: Vec<TextSpan>) -> Option<str> {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .Voice { speaker, .. } => {
+                    if !speaker.is_empty() {
+                        return .Some(speaker.clone())
+                    }
+                },
+                .Bold(ch) => {
+                    if find_first_voice_speaker(ch) is .Some(s) { return .Some(s) }
+                },
+                .Italic(ch) => {
+                    if find_first_voice_speaker(ch) is .Some(s) { return .Some(s) }
+                },
+                .Underline(ch) => {
+                    if find_first_voice_speaker(ch) is .Some(s) { return .Some(s) }
+                },
+                .Strike(ch) => {
+                    if find_first_voice_speaker(ch) is .Some(s) { return .Some(s) }
+                },
+                .Class { children, .. } => {
+                    if find_first_voice_speaker(children) is .Some(s) { return .Some(s) }
+                },
+                .Lang { children, .. } => {
+                    if find_first_voice_speaker(children) is .Some(s) { return .Some(s) }
+                },
+                _ => {},
+            }
+        }
+    }
+    .None
+}
+
+/// Return `true` if `spans` already contains an explicit `Voice` span.
+priv fn has_voice_span(spans: Vec<TextSpan>) -> bool {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .Voice { .. } => return true,
+                .Bold(ch) => { if has_voice_span(ch) { return true } },
+                .Italic(ch) => { if has_voice_span(ch) { return true } },
+                .Underline(ch) => { if has_voice_span(ch) { return true } },
+                .Strike(ch) => { if has_voice_span(ch) { return true } },
+                .Class { children, .. } => { if has_voice_span(children) { return true } },
+                .Lang { children, .. } => { if has_voice_span(children) { return true } },
+                _ => {},
+            }
+        }
+    }
+    false
+}

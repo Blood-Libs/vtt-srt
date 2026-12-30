@@ -1,0 +1,253 @@
+/// Tests for integer-millisecond `Timestamp` parsers/formatters and W3C WebVTT parsing & serialization.
+namespace vtt_srt
+
+test "timestamp: WebVTT long, short, >=100h, and error cases" {
+    let t1: Timestamp = parse_vtt_timestamp("00:00:00.000")?
+    assert t1.ms == 0u64
+    assert t1.format_vtt() == "00:00:00.000"
+    assert t1.format_vtt_short() == "00:00.000"
+
+    let t2: Timestamp = parse_vtt_timestamp("01:02:03.456")?
+    assert t2.ms == 3_723_456u64
+    assert t2.hours() == 1u64
+    assert t2.minutes() == 2u64
+    assert t2.seconds() == 3u64
+    assert t2.millis() == 456u64
+    assert t2.format_vtt() == "01:02:03.456"
+    assert t2.format_vtt_short() == "01:02:03.456"
+
+    // Short form MM:SS.mmm
+    let t3: Timestamp = parse_vtt_timestamp("59:59.999")?
+    assert t3.ms == 3_599_999u64
+    assert t3.format_vtt_short() == "59:59.999"
+
+    // Hours >= 100 (W3C WebVTT allows 2+ hour digits)
+    let t4: Timestamp = parse_vtt_timestamp("125:30:45.007")?
+    assert t4.hours() == 125u64
+    assert t4.minutes() == 30u64
+    assert t4.seconds() == 45u64
+    assert t4.millis() == 7u64
+    assert t4.format_vtt() == "125:30:45.007"
+
+    // Invalid WebVTT timestamps
+    assert !is_valid_vtt_timestamp("")
+    assert !is_valid_vtt_timestamp("0:01:02.000")
+    assert !is_valid_vtt_timestamp("00:60:00.000")
+    assert !is_valid_vtt_timestamp("00:00:60.000")
+    assert !is_valid_vtt_timestamp("00:01:02,500")
+    assert !is_valid_vtt_timestamp("00:01:02.50")
+    assert !is_valid_vtt_timestamp("100:00.000")
+    assert !is_valid_vtt_timestamp("99999999999999999999:00:00.000")
+    assert !is_valid_vtt_timestamp("00:01:02.500 ")
+}
+
+test "timestamp: SubRip strict & lenient and ASS centiseconds" {
+    // SubRip strict
+    let s1: Timestamp = parse_srt_timestamp("02:15:09,080")?
+    assert s1.ms == 8_109_080u64
+    assert s1.format_srt() == "02:15:09,080"
+    assert !is_valid_srt_timestamp("02:15:09.080")
+    assert !is_valid_srt_timestamp("2:15:09,080")
+
+    // SubRip lenient accepts '.', 1-digit hours, and 1..=3 fractional digits
+    let sl1: Timestamp = parse_srt_timestamp_lenient("0:01:02.5")?
+    assert sl1.ms == 62_500u64
+    let sl2: Timestamp = parse_srt_timestamp_lenient("00:01:02.25")?
+    assert sl2.ms == 62_250u64
+    let sl3: Timestamp = parse_srt_timestamp_lenient("100:00:00,009")?
+    assert sl3.ms == 360_000_009u64
+
+    // ASS/SSA exact centiseconds (× 10 ms)
+    let a1: Timestamp = parse_ass_timestamp("0:00:01.25")?
+    assert a1.ms == 1_250u64
+    assert a1.centis() == 25u64
+    assert a1.format_ass() == "0:00:01.25"
+
+    let a2: Timestamp = parse_ass_timestamp("12:34:56.99")?
+    assert a2.ms == 45_296_990u64
+    assert a2.format_ass() == "12:34:56.99"
+
+    // Carry rounding on format_ass: 00:00:59.996 -> 0:01:00.00
+    assert Timestamp.from_ms(59_996u64).format_ass() == "0:01:00.00"
+    assert Timestamp.from_ms(59_994u64).format_ass() == "0:00:59.99"
+
+    assert !is_valid_ass_timestamp("0:00:01.250")
+    assert !is_valid_ass_timestamp("0:00:01,25")
+    assert is_valid_timestamp("01:02.345")
+    assert is_valid_timestamp("00:01:02,345")
+    assert is_valid_timestamp("0:01:02.34")
+    assert !is_valid_timestamp("not-a-timestamp")
+}
+
+test "timestamp: shift_clamped and shift_checked edge cases" {
+    let t: Timestamp = Timestamp.from_ms(5_000u64)
+    assert t.shift_clamped(2_500i64).ms == 7_500u64
+    assert t.shift_clamped(-3_000i64).ms == 2_000u64
+    assert t.shift_clamped(-9_000i64).ms == 0u64
+    assert t.shift_clamped(std.i64.MIN).ms == 0u64
+
+    let checked_ok: Timestamp = t.shift_checked(-5_000i64, 0u64)?
+    assert checked_ok.ms == 0u64
+    let checked_err: Result<Timestamp, SubtitleError> = try t.shift_checked(-5_001i64, 7u64)
+    assert checked_err == .Err(.NegativeTimestamp { cue_index: 7u64 })
+}
+
+test "vtt: full W3C WebVTT document with BOM, header metadata, REGION, STYLE, NOTE, cue settings, markup & entities" {
+    let sample: str = "\u{FEFF}WEBVTT - Demo Broadcast Track\r\n"
+        .concat("Kind: captions\r\n")
+        .concat("Language: pt-BR\r\n")
+        .concat("\r\n")
+        .concat("REGION\r\n")
+        .concat("id:fred\r\n")
+        .concat("width:40%\r\n")
+        .concat("lines:3\r\n")
+        .concat("regionanchor:0%,100%\r\n")
+        .concat("viewportanchor:10%,90%\r\n")
+        .concat("scroll:up\r\n")
+        .concat("\r\n")
+        .concat("STYLE\r\n")
+        .concat("::cue(.yellow) {\r\n")
+        .concat("  color: yellow;\r\n")
+        .concat("}\r\n")
+        .concat("\r\n")
+        .concat("NOTE Opening comment\r\n")
+        .concat("second line of note\r\n")
+        .concat("\r\n")
+        .concat("cue-1\r\n")
+        .concat("00:00:01.000 --> 00:00:04.500 vertical:rl line:10%,start position:50%,line-left size:80% align:center region:fred\r\n")
+        .concat("<v.loud Roger Bingham>We are in <b>New York &amp;</b> <i>loving</i> <c.yellow.big>it</c>!\r\n")
+        .concat("\r\n")
+        .concat("00:05.000 --> 00:09.250 align:left line:-1,end\r\n")
+        .concat("<lang pt-BR><u>Teste</u> <00:00:06.500>karaoke &lt;ok&gt;&nbsp;fim</lang> <ruby>東京<rt>とうきょう</rt></ruby>\r\n")
+        .concat("\r\n")
+        .concat("NOTE Trailing note\r\n")
+
+    let track: SubtitleTrack = parse_vtt_strict(sample)?
+    assert track.metadata.source_format == .WebVtt
+    assert track.metadata.title == .Some("- Demo Broadcast Track")
+    assert track.metadata.extra.len() == 2u64
+    assert track.metadata.extra[0u64] == ("Kind", "captions")
+    assert track.metadata.extra[1u64] == ("Language", "pt-BR")
+
+    // REGION
+    assert track.regions.len() == 1u64
+    assert track.regions[0u64].id == "fred"
+    assert track.regions[0u64].width_pct == 40.0
+    assert track.regions[0u64].lines == 3u64
+    assert track.regions[0u64].region_anchor == AnchorPoint { x_pct: 0.0, y_pct: 100.0 }
+    assert track.regions[0u64].viewport_anchor == AnchorPoint { x_pct: 10.0, y_pct: 90.0 }
+    assert track.regions[0u64].scroll == .Up
+
+    // STYLE
+    assert track.styles.len() == 1u64
+    assert track.styles[0u64] == .VttCss("::cue(.yellow) {\n  color: yellow;\n}")
+
+    // NOTES
+    assert track.notes.len() == 2u64
+    assert track.notes[0u64].text == "Opening comment\nsecond line of note"
+    assert track.notes[0u64].before_cue == .Some(0u64)
+    assert track.notes[1u64].text == "Trailing note"
+    assert track.notes[1u64].before_cue == .Some(2u64)
+
+    // CUE 0
+    assert track.cues.len() == 2u64
+    assert track.cues[0u64].id == .Some("cue-1")
+    assert track.cues[0u64].start.ms == 1_000u64
+    assert track.cues[0u64].end.ms == 4_500u64
+    assert track.cues[0u64].speaker == .Some("Roger Bingham")
+    assert track.cues[0u64].settings.vertical == .Some(.Rl)
+    assert track.cues[0u64].settings.line == .Some(LineSetting { value: .Percent(10.0), align: .Some(.Start) })
+    assert track.cues[0u64].settings.position == .Some(PositionSetting { value: 50.0, align: .Some(.LineLeft) })
+    assert track.cues[0u64].settings.size == .Some(80.0)
+    assert track.cues[0u64].settings.align == .Some(.Center)
+    assert track.cues[0u64].settings.r#region == .Some("fred")
+    assert track.cues[0u64].plain_text() == "We are in New York & loving it!"
+
+    // CUE 1 (short timestamps, karaoke inline timestamp, entities, ruby)
+    assert track.cues[1u64].start.ms == 5_000u64
+    assert track.cues[1u64].end.ms == 9_250u64
+    assert track.cues[1u64].settings.align == .Some(.Left)
+    assert track.cues[1u64].settings.line == .Some(LineSetting { value: .Number(-1i64), align: .Some(.End) })
+    assert track.cues[1u64].plain_text() == "Teste karaoke <ok>\u{00A0}fim 東京"
+
+    // Canonical writer round-trip
+    let formatted: str = format_vtt(track)
+    let reparsed: SubtitleTrack = parse_vtt_strict(formatted)?
+    assert reparsed == track
+}
+
+test "vtt: strict mode rejects malformed header, post-cue STYLE, bad cue settings, and inverted timings" {
+    let bad_hdr: Result<SubtitleTrack, SubtitleError> = try parse_vtt("WEBVTTX\n\n00:00:01.000 --> 00:00:02.000\nHi\n")
+    assert bad_hdr is .Err(.InvalidVttHeader { .. })
+
+    let arrow_in_hdr: Result<SubtitleTrack, SubtitleError> = try parse_vtt("WEBVTT\n00:00:01.000 --> 00:00:02.000\nHi\n")
+    assert arrow_in_hdr is .Err(.InvalidVttHeader { .. })
+
+    let late_style: Result<SubtitleTrack, SubtitleError> = try parse_vtt_strict(
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n\nSTYLE\n::cue { color: red; }\n"
+    )
+    assert late_style is .Err(.InvalidVttBlock { .. })
+
+    let bad_setting: Result<SubtitleTrack, SubtitleError> = try parse_vtt_strict(
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:bogus\nHi\n"
+    )
+    assert bad_setting is .Err(.InvalidCueSetting { .. })
+
+    let inverted: Result<SubtitleTrack, SubtitleError> = try parse_vtt_strict(
+        "WEBVTT\n\n00:00:05.000 --> 00:00:02.000\nHi\n"
+    )
+    assert inverted is .Err(.InvalidCueTiming { .. })
+}
+
+test "vtt: entity decoding (&lrm;, &rlm;, numeric decimal & hex)" {
+    let spans: Vec<TextSpan> = parse_vtt_cue_text("A&lrm;B&rlm;C &#65; &#x42; &unknown;")
+    assert spans_plain_text(spans) == "A\u{200E}B\u{200F}C A B &unknown;"
+}
+
+test "vtt: empty track, tab title, all cue settings variants, arrow escaping, and deeply nested markup" {
+    // Minimal valid empty WebVTT
+    let empty_t: SubtitleTrack = parse_vtt_strict("WEBVTT")?
+    assert empty_t.cues.len() == 0u64
+
+    // Tab separator after WEBVTT + all remaining cue setting variants
+    let doc: str = "WEBVTT\tTab Title\n\n"
+        .concat("00:00:00.500 --> 00:00:02.000 vertical:lr line:auto position:25%,center align:start\n")
+        .concat("A\n\n")
+        .concat("00:00:02.000 --> 00:00:04.000 line:0 position:75%,line-right align:end\n")
+        .concat("B\n\n")
+        .concat("00:00:04.000 --> 00:00:06.000 position:50%,auto align:right\n")
+        .concat("C\n")
+    let t: SubtitleTrack = parse_vtt_strict(doc)?
+    assert t.metadata.title == .Some("Tab Title")
+    assert t.cues.len() == 3u64
+    assert t.cues[0u64].settings.vertical == .Some(.Lr)
+    assert t.cues[0u64].settings.line == .Some(LineSetting { value: .Auto, align: .None })
+    assert t.cues[0u64].settings.position == .Some(PositionSetting { value: 25.0, align: .Some(.Center) })
+    assert t.cues[0u64].settings.align == .Some(.Start)
+    assert t.cues[1u64].settings.position == .Some(PositionSetting { value: 75.0, align: .Some(.LineRight) })
+    assert t.cues[1u64].settings.align == .Some(.End)
+    assert t.cues[2u64].settings.position == .Some(PositionSetting { value: 50.0, align: .Some(.Auto) })
+    assert t.cues[2u64].settings.align == .Some(.Right)
+    assert parse_vtt_strict(format_vtt(t))? == t
+
+    // Lenient legacy align:middle maps to Center
+    let mid: SubtitleTrack = parse_vtt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:middle\nMid\n")?
+    assert mid.cues[0u64].settings.align == .Some(.Center)
+
+    // Escaping `-->` and blank lines inside cue text keeps output valid WebVTT
+    let tricky: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    tricky.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(3_000u64), "Speed A --> B\n\nNext"))
+    let out: str = format_vtt(tricky)
+    assert out.contains("Speed A --&gt; B")
+    let reparsed: SubtitleTrack = parse_vtt_strict(out)?
+    assert reparsed.cues.len() == 1u64
+    assert reparsed.cues[0u64].plain_text() == "Speed A --> B\nNext"
+
+    // Deeply nested tags (64 levels) never overflow stack (bounded at 32)
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..64u64 { deep.push_str("<b>") }
+    deep.push_str("core")
+    for _ in 0u64..64u64 { deep.push_str("</b>") }
+    let deep_spans: Vec<TextSpan> = parse_vtt_cue_text(deep.to_str() ?? "")
+    assert spans_plain_text(deep_spans) == "core"
+}

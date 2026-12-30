@@ -1,0 +1,62 @@
+/// Error types for W3C WebVTT, SubRip (.srt), and SubStation Alpha (.ass/.ssa v4+)
+/// parsers, validators, cross-converters, and timeline operations.
+namespace vtt_srt
+
+/// Errors returned while parsing, validating, converting, or manipulating subtitle tracks.
+@derive(Copy, Eq, Show)
+pub enum SubtitleError {
+    /// Input text or byte slice is empty.
+    Empty,
+    /// Input bytes are not valid UTF-8 starting at byte `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Malformed or out-of-range WebVTT, SubRip, or ASS/SSA timestamp at byte `at`.
+    InvalidTimestamp { pub at: u64 },
+    /// Missing or invalid `WEBVTT` file signature at byte `at`.
+    InvalidVttHeader { pub at: u64 },
+    /// Malformed WebVTT `REGION`, `STYLE`, or cue block starting at 1-based `line`.
+    InvalidVttBlock { pub line: u64 },
+    /// Malformed cue timing line (`start --> end`) or inverted timing at 1-based `line`.
+    InvalidCueTiming { pub line: u64 },
+    /// Invalid WebVTT cue setting key or value at 1-based `line`.
+    InvalidCueSetting { pub line: u64 },
+    /// Missing or invalid numeric SubRip cue sequence number at 1-based `line`.
+    InvalidSrtIndex { pub line: u64 },
+    /// Malformed SubRip cue block at 1-based `line`.
+    InvalidSrtBlock { pub line: u64 },
+    /// Malformed ASS/SSA section header or missing `[Events]`/`Format:` declaration at 1-based `line`.
+    InvalidAssSection { pub line: u64 },
+    /// Malformed ASS/SSA `Style:`, `Dialogue:`, `Comment:`, or color entry at 1-based `line`.
+    InvalidAssLine { pub line: u64 },
+    /// Format auto-detection could not identify WebVTT, SubRip, or ASS/SSA input.
+    UnknownFormat,
+    /// Checked timestamp shift produced a negative timestamp on cue `cue_index`.
+    NegativeTimestamp { pub cue_index: u64 },
+    /// Framerate scaling received a non-finite or non-positive `from_fps` or `to_fps`.
+    InvalidFramerate,
+    /// Time range slicing received `from > to`.
+    InvalidTimeRange,
+    /// Integer arithmetic overflow during timestamp calculation or scaling.
+    Overflow,
+}
+
+/// Format a `SubtitleError` as a human-readable diagnostic message.
+pub fn SubtitleError.format(e: SubtitleError) -> str {
+    match e {
+        .Empty => "subtitle input is empty",
+        .InvalidUtf8 { at } => "invalid UTF-8 byte sequence at offset ${at}",
+        .InvalidTimestamp { at } => "invalid subtitle timestamp at byte offset ${at}",
+        .InvalidVttHeader { at } => "invalid or missing WEBVTT header at byte offset ${at}",
+        .InvalidVttBlock { line } => "invalid WebVTT block at line ${line}",
+        .InvalidCueTiming { line } => "invalid cue timing line at line ${line}",
+        .InvalidCueSetting { line } => "invalid WebVTT cue setting at line ${line}",
+        .InvalidSrtIndex { line } => "invalid SubRip sequence number at line ${line}",
+        .InvalidSrtBlock { line } => "invalid SubRip cue block at line ${line}",
+        .InvalidAssSection { line } => "invalid ASS/SSA section or missing Format declaration at line ${line}",
+        .InvalidAssLine { line } => "invalid ASS/SSA line or value at line ${line}",
+        .UnknownFormat => "unable to detect subtitle format (expected WebVTT, SRT, or ASS/SSA)",
+        .NegativeTimestamp { cue_index } => "timestamp shift would produce a negative timestamp at cue ${cue_index}",
+        .InvalidFramerate => "framerate values must be finite and strictly positive",
+        .InvalidTimeRange => "slice range start timestamp exceeds end timestamp",
+        .Overflow => "timestamp arithmetic overflow",
+    }
+}

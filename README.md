@@ -1,0 +1,103 @@
+# `vtt_srt`
+
+Pure Blood `v0.0.26` subtitle engine, cross-converter, broadcast QA validator, and timeline manipulation library for **W3C WebVTT (`.vtt`)**, **SubRip (`.srt`)**, and **SubStation Alpha (`.ass` / `.ssa` v4+)**.
+
+- **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only, including `std.json.Writer` for RFC 8259 JSON export).
+- **Freestanding `wasm32-unknown-unknown`, Blood BIR VM, and native LLVM compatible** — no filesystem, network, clock, or OS assumptions.
+- **Exact integer-millisecond timing (`Timestamp { ms: u64 }`)** — zero floating-point drift across parsing, formatting, shifting, overlap resolution, and multi-format conversion.
+- **Zero-allocation hot paths** — verified under **`@budget(max_heap_allocs: 0)`** for `parse_vtt_timestamp`, `parse_srt_timestamp`, `parse_srt_timestamp_lenient`, `parse_ass_timestamp`, `is_valid_vtt_timestamp`, `is_valid_srt_timestamp`, `is_valid_ass_timestamp`, `is_valid_timestamp`, and `detect_format`.
+- **Lossless round-trips & trap-free fuzzing** — verified with `std.Tape` property tests across `0..=360_000_000 ms`, WebVTT/SRT/ASS round-trips, and arbitrary byte fuzzing.
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/vtt-srt@v0.1.0
+```
+
+## Quick Examples
+
+### W3C WebVTT Parsing, Formatting & Zero-Alloc Timestamps
+
+```blood
+// Zero-allocation timestamp parsing (verified @budget(max_heap_allocs: 0))
+let t_vtt: vtt_srt.Timestamp = vtt_srt.parse_vtt_timestamp("01:02:03.456")?
+let t_short: vtt_srt.Timestamp = vtt_srt.parse_vtt_timestamp("59:59.999")?
+let t_srt: vtt_srt.Timestamp = vtt_srt.parse_srt_timestamp("00:01:02,500")?
+let t_ass: vtt_srt.Timestamp = vtt_srt.parse_ass_timestamp("0:01:02.50")?
+assert t_srt == t_ass
+
+// Parse full W3C WebVTT (STYLE, REGION, NOTE, cue settings, voice/karaoke tags, entities)
+let vtt: str = "WEBVTT Demo\n\nREGION\nid:top\nwidth:80%\nlines:2\n\ncue-1\n00:00:01.000 --> 00:00:04.500 align:center region:top\n<v Alice><b>Hello &amp;</b> <00:00:02.500>welcome!</v>\n"
+let track: vtt_srt.SubtitleTrack = vtt_srt.parse_vtt_strict(vtt)?
+assert track.cues[0u64].speaker == .Some("Alice")
+assert track.cues[0u64].plain_text() == "Hello & welcome!"
+let canonical: str = vtt_srt.format_vtt(track)
+```
+
+### Auto-Detection & Cross-Conversion (`SRT <-> WebVTT <-> ASS`)
+
+```blood
+let srt_src: str = "1\n00:00:01,250 --> 00:00:03,750\n<b>Bold</b> and <i>italic</i>\n"
+assert vtt_srt.detect_format(srt_src) == .Srt
+
+let as_vtt: str = vtt_srt.srt_to_vtt(srt_src)?
+let as_ass: str = vtt_srt.vtt_to_ass(as_vtt)?
+let back_to_srt: str = vtt_srt.ass_to_srt(as_ass)?
+let auto_converted: str = vtt_srt.convert(srt_src, .WebVtt)?
+```
+
+### Production Timeline Ops, Broadcast QA Validation & JSON Export
+
+```blood
+let track: vtt_srt.SubtitleTrack = vtt_srt.parse_auto(src)?
+
+// Shift by +1.5s, convert 23.976 fps -> 25.0 fps PAL speedup, sort & resolve overlaps
+let shifted: vtt_srt.SubtitleTrack = vtt_srt.shift_times(track, 1_500i64)
+let pal: vtt_srt.SubtitleTrack = vtt_srt.scale_framerate(shifted, 23.976, 25.0)?
+let clean: vtt_srt.SubtitleTrack = vtt_srt.fix_overlaps(pal, 50u64)
+
+// Extract active cues at 00:00:02.500 or clip a 10-second slice rebased to 00:00:00.000
+let active: Vec<u64> = vtt_srt.cue_at(clean, vtt_srt.Timestamp.from_ms(2_500u64))
+let clip: vtt_srt.SubtitleTrack = vtt_srt.slice_range_rebased(
+    clean,
+    vtt_srt.Timestamp.from_ms(10_000u64),
+    vtt_srt.Timestamp.from_ms(20_000u64),
+)?
+
+// Broadcast QA checks (end <= start, min/max duration, CPS > 20, line > 42 Unicode chars, > 2 lines, overlaps)
+let warnings: Vec<vtt_srt.ValidationWarning> = vtt_srt.validate_track(clean, vtt_srt.ValidationOptions.default_opts())
+
+// Compact RFC 8259 JSON export via std.json.Writer
+let json: str = vtt_srt.to_json(clean)
+```
+
+## API Surface
+
+| Module | Key Types & Functions |
+|---|---|
+| `timestamp.blood` | `Timestamp` (`ms: u64`, `@derive(Copy, Eq, Ord, Hash, Show)`), `parse_vtt_timestamp` *(0-alloc)*, `parse_srt_timestamp` *(0-alloc)*, `parse_srt_timestamp_lenient` *(0-alloc)*, `parse_ass_timestamp` *(0-alloc)*, `is_valid_*_timestamp` / `is_valid_timestamp` *(0-alloc)*, `format_vtt`, `format_vtt_short`, `format_srt`, `format_ass`, `shift_clamped`, `shift_checked` |
+| `model.blood` | `SubtitleTrack`, `Cue`, `CueSettings`, `SrtCoords`, `LineSetting`, `PositionSetting`, `VerticalDirection`, `CueAlign`, `TextSpan`, `spans_plain_text`, `StyleBlock`, `AssStyle`, `AssColor`, `RegionBlock`, `AnchorPoint`, `RegionScroll`, `NoteBlock`, `TrackMetadata`, `SubtitleFormat` |
+| `vtt.blood` | `VttParseOptions`, `parse_vtt`, `parse_vtt_strict`, `parse_vtt_with`, `parse_vtt_bytes`, `parse_vtt_cue_text`, `format_vtt`, `format_vtt_with` |
+| `srt.blood` | `SrtParseOptions`, `SrtFormatOptions`, `parse_srt`, `parse_srt_strict`, `parse_srt_with`, `parse_srt_bytes`, `parse_srt_cue_text`, `format_srt`, `format_srt_with`, `format_srt_plain` |
+| `ass.blood` | `parse_ass`, `parse_ass_bytes`, `parse_ass_text`, `format_ass` |
+| `ops.blood` | `detect_format` *(0-alloc)*, `detect_format_bytes` *(0-alloc)*, `parse_auto`, `parse_auto_bytes`, `srt_to_vtt`, `vtt_to_srt`, `ass_to_vtt`, `ass_to_srt`, `vtt_to_ass`, `srt_to_ass`, `convert`, `shift_times`, `shift_times_checked`, `scale_framerate`, `sort_cues`, `find_overlaps`, `fix_overlaps`, `merge_tracks`, `split_by_time`, `slice_range`, `slice_range_rebased`, `cue_at`, `ValidationOptions`, `ValidationWarning`, `validate_track`, `to_json` |
+| `error.blood` | `SubtitleError` (`@derive(Copy, Eq, Show)` with `.format()`) |
+
+## Specification Coverage
+
+| Specification / Feature | Coverage | Notes |
+|---|---|---|
+| **W3C WebVTT** | Full core specification | UTF-8 BOM, `WEBVTT` header + title + metadata lines, `REGION` (all 6 settings), `STYLE`, `NOTE` (single/multi-line), Cue IDs, long (`HH+:MM:SS.mmm` incl. `>= 100h`) & short (`MM:SS.mmm`) timestamps, all 6 cue settings (`vertical`, `line`, `position`, `size`, `align`, `region`), cue text markup (`<b>`, `<i>`, `<u>`, `<s>`, `<c.cls>`, `<v>`, `<lang>`, `<ruby>`, `<rt>`, `<HH:MM:SS.mmm>`), HTML/VTT entities (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`, `&lrm;`, `&rlm;`, numeric refs), strict & lenient modes |
+| **SubRip (`.srt`)** | Full specification | UTF-8 BOM, CRLF/CR/LF, strict & lenient modes (`,` and `.`, 1..3 frac digits, missing indices, extra blank lines), optional `X1:.. X2:.. Y1:.. Y2:..` coordinates, HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<font color="...">`), legacy `{b}`/`{i}`/`{u}`/`{s}`, embedded `{\an...}` overrides, canonical writer (`1..N`) with optional tag stripping and CRLF |
+| **ASS / SSA v4+** | Core `[Script Info]`, `[V4+ Styles]`, `[V4 Styles]`, `[Events]` | Dynamic `Format:` column ordering for both styles and events, `&HAABBGGRR` / `&HBBGGRR` / decimal colors, `Dialogue:` and `Comment:`, verbatim comma preservation in final `Text` field, `\N`/`\n`/`\h` escapes, override decoding (`{\b1}`, `{\i1}`, `{\u1}`, `{\s1}`, `{\an1..9}`, `{\pos(x,y)}`, `{\r}`, passthrough tags), canonical writer for MPV/FFmpeg/libass |
+| **Timeline & Broadcast QA** | Complete production toolkit | Clamped & checked shifts (including inline karaoke timestamps), framerate scaling (`23.976 <-> 25.0` etc.), stable `(start, end)` sort, `O(n log n + k)` overlap detection & gap-preserving fixer, track merging with style/region deduplication, time splitting with straddle clipping, range slicing/rebasing, half-open `cue_at`, Unicode-aware CPS/line-length/line-count/duration/overlap/region validator, RFC 8259 JSON export |
+
+## Known Limitations
+
+- ASS `[Fonts]` and `[Graphics]` binary/uuencoded attachment sections are skipped rather than decoded into font blobs.
+- Complex ASS vector drawing commands (`\p1`..`\p0`) and animated transforms (`\t(...)`) are preserved verbatim as `TextSpan.AssOverride` blocks rather than rasterized or translated into WebVTT CSS.
+- WebVTT `Cue.plain_text()` omits ruby phonetic annotations (`<rt>`) so base captions read cleanly; `<rt>` nodes remain intact in `Cue.spans`, `format_vtt`, and `to_json`.
+
+## License & Notices
+
+Licensed under the [MIT License](LICENSE). Clean-room implementation based on open specifications — see [NOTICE.md](NOTICE.md).

@@ -1,0 +1,957 @@
+/// Subtitle format auto-detection, cross-conversion (`WebVTT <-> SRT <-> ASS`),
+/// RFC 8259 JSON export via `std.json.Writer`, broadcast QA validation (CPS, line length,
+/// line count, overlaps, durations), and timeline operations (shift, framerate scaling,
+/// stable sort, overlap detection/fixing, merge, split, slice, and active cue lookup).
+namespace vtt_srt
+
+// --- Format Auto-Detection & Auto-Parse ---
+
+/// Detect the subtitle container format (`WebVtt`, `Srt`, `Ass`, or `Unknown`) from raw bytes.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` compatible).
+pub fn detect_format_bytes(bytes: [u8]) -> SubtitleFormat {
+    let n: u64 = bytes.len()
+    let i: u64 = strip_utf8_bom_offset(bytes)
+    // Skip leading blank lines / ASCII whitespace.
+    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= n { return .Unknown }
+
+    // 1. Check W3C WebVTT signature `WEBVTT` followed by EOF/LF/CR/SP/TAB.
+    if n - i >= 6u64 && bytes_eq(bytes[i..(i + 6u64)], "WEBVTT") {
+        if n - i == 6u64 { return .WebVtt }
+        let nxt: u8 = bytes[i + 6u64]
+        if nxt == 32u8 || nxt == 9u8 || nxt == 10u8 || nxt == 13u8 {
+            return .WebVtt
+        }
+    }
+
+    // 2. Scan first lines for ASS/SSA section headers or SRT timing lines (zero heap allocations).
+    let line_count: u64 = 0u64
+    let cur: u64 = i
+    while cur < n && line_count < 32u64 {
+        let line_end: u64 = cur
+        while line_end < n && bytes[line_end] != 10u8 && bytes[line_end] != 13u8 {
+            line_end += 1u64
+        }
+        let (ts, te) = trim_ht_bounds(bytes, cur, line_end)
+        if ts < te {
+            let line: [u8] = bytes[ts..te]
+            if line[0u64] == 91u8 && line[line.len() - 1u64] == 93u8 {
+                let inner: [u8] = line[1u64..(line.len() - 1u64)]
+                let (ss, se) = trim_ht_bounds(inner, 0u64, inner.len())
+                let sec: [u8] = inner[ss..se]
+                if ascii_eq_ignore_case(sec, "script info")
+                    || ascii_eq_ignore_case(sec, "v4+ styles")
+                    || ascii_eq_ignore_case(sec, "v4 styles")
+                    || ascii_eq_ignore_case(sec, "events")
+                {
+                    return .Ass
+                }
+            }
+            if find_arrow_in(bytes, ts, te) is .Some(arrow) {
+                let (ls, le) = trim_ht_bounds(bytes, ts, arrow)
+                if ls < le {
+                    let r: Result<Timestamp, SubtitleError> = try parse_srt_timestamp_lenient_bytes(bytes[ls..le])
+                    if r.is_ok() {
+                        return .Srt
+                    }
+                }
+            }
+            line_count += 1u64
+        }
+        cur = line_end
+        if cur < n && bytes[cur] == 13u8 { cur += 1u64 }
+        if cur < n && bytes[cur] == 10u8 { cur += 1u64 }
+    }
+
+    .Unknown
+}
+
+/// Detect the subtitle container format (`WebVtt`, `Srt`, `Ass`, or `Unknown`) from UTF-8 `src`.
+/// Zero heap allocations.
+pub fn detect_format(src: str) -> SubtitleFormat {
+    detect_format_bytes(src)
+}
+
+/// Automatically detect the subtitle format and parse UTF-8 `src` into a unified `SubtitleTrack`.
+pub fn parse_auto(src: str) -> SubtitleTrack fails { SubtitleError } {
+    if src.is_empty() {
+        fail .Empty
+    }
+    match detect_format(src) {
+        .WebVtt => parse_vtt(src)?,
+        .Srt => parse_srt(src)?,
+        .Ass => parse_ass(src)?,
+        .Unknown => fail .UnknownFormat,
+    }
+}
+
+/// Automatically detect the subtitle format and parse raw UTF-8 `bytes` into a unified `SubtitleTrack`.
+pub fn parse_auto_bytes(bytes: [u8]) -> SubtitleTrack fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let s: str = decode_utf8_bytes(bytes)?
+    parse_auto(s)?
+}
+
+// --- Cross-Converters ---
+
+/// Convert SubRip (`.srt`) text directly to canonical W3C WebVTT.
+pub fn srt_to_vtt(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_srt(src)?
+    format_vtt(track)
+}
+
+/// Convert W3C WebVTT text directly to canonical SubRip (`.srt`).
+pub fn vtt_to_srt(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_vtt(src)?
+    format_srt(track)
+}
+
+/// Convert ASS/SSA v4+ text directly to canonical W3C WebVTT.
+pub fn ass_to_vtt(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_ass(src)?
+    format_vtt(track)
+}
+
+/// Convert ASS/SSA v4+ text directly to canonical SubRip (`.srt`).
+pub fn ass_to_srt(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_ass(src)?
+    format_srt(track)
+}
+
+/// Convert W3C WebVTT text directly to canonical ASS v4+.
+pub fn vtt_to_ass(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_vtt(src)?
+    format_ass(track)
+}
+
+/// Convert SubRip (`.srt`) text directly to canonical ASS v4+.
+pub fn srt_to_ass(src: str) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_srt(src)?
+    format_ass(track)
+}
+
+/// Auto-detect input format and convert to `target` (`WebVtt`, `Srt`, or `Ass`).
+pub fn convert(src: str, target: SubtitleFormat) -> str fails { SubtitleError } {
+    let track: SubtitleTrack = parse_auto(src)?
+    match target {
+        .WebVtt => format_vtt(track),
+        .Srt => format_srt(track),
+        .Ass => format_ass(track),
+        .Unknown => fail .UnknownFormat,
+    }
+}
+
+// --- Timeline Operations ---
+
+priv fn shift_spans_clamped(spans: Vec<TextSpan>, delta_ms: i64) -> Vec<TextSpan> {
+    let out: Vec<TextSpan> = Vec.with_capacity<TextSpan>(spans.len())
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            let mapped: TextSpan = match sp {
+                .Text(s) => .Text(s.clone()),
+                .Bold(ch) => .Bold(shift_spans_clamped(ch, delta_ms)),
+                .Italic(ch) => .Italic(shift_spans_clamped(ch, delta_ms)),
+                .Underline(ch) => .Underline(shift_spans_clamped(ch, delta_ms)),
+                .Strike(ch) => .Strike(shift_spans_clamped(ch, delta_ms)),
+                .Class { classes, children } => .Class { classes: classes.clone(), children: shift_spans_clamped(children, delta_ms) },
+                .Voice { speaker, classes, children } => .Voice {
+                    speaker: speaker.clone(),
+                    classes: classes.clone(),
+                    children: shift_spans_clamped(children, delta_ms),
+                },
+                .Lang { lang, classes, children } => .Lang {
+                    lang: lang.clone(),
+                    classes: classes.clone(),
+                    children: shift_spans_clamped(children, delta_ms),
+                },
+                .Ruby(ch) => .Ruby(shift_spans_clamped(ch, delta_ms)),
+                .RubyText(ch) => .RubyText(shift_spans_clamped(ch, delta_ms)),
+                .FontColor { color, children } => .FontColor { color: color.clone(), children: shift_spans_clamped(children, delta_ms) },
+                .InlineTimestamp(ts) => .InlineTimestamp(ts.shift_clamped(delta_ms)),
+                .AssOverride(raw) => .AssOverride(raw.clone()),
+            }
+            out.push(move mapped)
+        }
+    }
+    out
+}
+
+priv fn shift_spans_checked(spans: Vec<TextSpan>, delta_ms: i64, cue_index: u64) -> Vec<TextSpan> fails { SubtitleError } {
+    let out: Vec<TextSpan> = Vec.with_capacity<TextSpan>(spans.len())
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            let mapped: TextSpan = match sp {
+                .Text(s) => .Text(s.clone()),
+                .Bold(ch) => .Bold(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .Italic(ch) => .Italic(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .Underline(ch) => .Underline(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .Strike(ch) => .Strike(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .Class { classes, children } => .Class {
+                    classes: classes.clone(),
+                    children: shift_spans_checked(children, delta_ms, cue_index)?,
+                },
+                .Voice { speaker, classes, children } => .Voice {
+                    speaker: speaker.clone(),
+                    classes: classes.clone(),
+                    children: shift_spans_checked(children, delta_ms, cue_index)?,
+                },
+                .Lang { lang, classes, children } => .Lang {
+                    lang: lang.clone(),
+                    classes: classes.clone(),
+                    children: shift_spans_checked(children, delta_ms, cue_index)?,
+                },
+                .Ruby(ch) => .Ruby(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .RubyText(ch) => .RubyText(shift_spans_checked(ch, delta_ms, cue_index)?),
+                .FontColor { color, children } => .FontColor {
+                    color: color.clone(),
+                    children: shift_spans_checked(children, delta_ms, cue_index)?,
+                },
+                .InlineTimestamp(ts) => .InlineTimestamp(ts.shift_checked(delta_ms, cue_index)?),
+                .AssOverride(raw) => .AssOverride(raw.clone()),
+            }
+            out.push(move mapped)
+        }
+    }
+    out
+}
+
+/// Shift all cue timestamps (and inline karaoke timestamps) by signed `delta_ms`,
+/// clamping negative timestamps at `0 ms`.
+pub fn shift_times(track: SubtitleTrack, delta_ms: i64) -> SubtitleTrack {
+    let out: SubtitleTrack = track.clone()
+    for i in 0u64..out.cues.len() {
+        out.cues[i].start = out.cues[i].start.shift_clamped(delta_ms)
+        out.cues[i].end = out.cues[i].end.shift_clamped(delta_ms)
+        let shifted_spans: Vec<TextSpan> = shift_spans_clamped(out.cues[i].spans, delta_ms)
+        out.cues[i].spans = move shifted_spans
+    }
+    for i in 0u64..out.notes.len() {
+        if out.notes[i].start is .Some(st) {
+            out.notes[i].start = .Some(st.shift_clamped(delta_ms))
+        }
+        if out.notes[i].end is .Some(en) {
+            out.notes[i].end = .Some(en.shift_clamped(delta_ms))
+        }
+    }
+    out
+}
+
+/// Shift all cue timestamps (and inline karaoke timestamps) by signed `delta_ms`,
+/// failing with `SubtitleError.NegativeTimestamp` if any timestamp would become negative.
+pub fn shift_times_checked(track: SubtitleTrack, delta_ms: i64) -> SubtitleTrack fails { SubtitleError } {
+    let out: SubtitleTrack = track.clone()
+    for i in 0u64..out.cues.len() {
+        out.cues[i].start = out.cues[i].start.shift_checked(delta_ms, i)?
+        out.cues[i].end = out.cues[i].end.shift_checked(delta_ms, i)?
+        let shifted_spans: Vec<TextSpan> = shift_spans_checked(out.cues[i].spans, delta_ms, i)?
+        out.cues[i].spans = move shifted_spans
+    }
+    out
+}
+
+priv fn scale_timestamp_ratio(ts: Timestamp, ratio: f64) -> Timestamp fails { SubtitleError } {
+    let scaled: f64 = ts.ms.to_f64() * ratio
+    if !std.f64.is_finite(scaled) || scaled < 0.0 || scaled > 18_446_744_073_709_550_000.0 {
+        fail .Overflow
+    }
+    Timestamp { ms: (scaled + 0.5).to_u64() }
+}
+
+priv fn scale_spans_ratio(spans: Vec<TextSpan>, ratio: f64) -> Vec<TextSpan> fails { SubtitleError } {
+    let out: Vec<TextSpan> = Vec.with_capacity<TextSpan>(spans.len())
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            let mapped: TextSpan = match sp {
+                .Text(s) => .Text(s.clone()),
+                .Bold(ch) => .Bold(scale_spans_ratio(ch, ratio)?),
+                .Italic(ch) => .Italic(scale_spans_ratio(ch, ratio)?),
+                .Underline(ch) => .Underline(scale_spans_ratio(ch, ratio)?),
+                .Strike(ch) => .Strike(scale_spans_ratio(ch, ratio)?),
+                .Class { classes, children } => .Class { classes: classes.clone(), children: scale_spans_ratio(children, ratio)? },
+                .Voice { speaker, classes, children } => .Voice {
+                    speaker: speaker.clone(),
+                    classes: classes.clone(),
+                    children: scale_spans_ratio(children, ratio)?,
+                },
+                .Lang { lang, classes, children } => .Lang {
+                    lang: lang.clone(),
+                    classes: classes.clone(),
+                    children: scale_spans_ratio(children, ratio)?,
+                },
+                .Ruby(ch) => .Ruby(scale_spans_ratio(ch, ratio)?),
+                .RubyText(ch) => .RubyText(scale_spans_ratio(ch, ratio)?),
+                .FontColor { color, children } => .FontColor { color: color.clone(), children: scale_spans_ratio(children, ratio)? },
+                .InlineTimestamp(ts) => .InlineTimestamp(scale_timestamp_ratio(ts, ratio)?),
+                .AssOverride(raw) => .AssOverride(raw.clone()),
+            }
+            out.push(move mapped)
+        }
+    }
+    out
+}
+
+/// Scale all timestamps for framerate conversion (`t_new = round(t_old * from_fps / to_fps)`),
+/// e.g. cinema 23.976 fps -> PAL 25.0 fps speedup (4% shorter) or reverse.
+pub fn scale_framerate(track: SubtitleTrack, from_fps: f64, to_fps: f64) -> SubtitleTrack fails { SubtitleError } {
+    if !std.f64.is_finite(from_fps) || !std.f64.is_finite(to_fps) || from_fps <= 0.0 || to_fps <= 0.0 {
+        fail .InvalidFramerate
+    }
+    let ratio: f64 = from_fps / to_fps
+    let out: SubtitleTrack = track.clone()
+    for i in 0u64..out.cues.len() {
+        out.cues[i].start = scale_timestamp_ratio(out.cues[i].start, ratio)?
+        out.cues[i].end = scale_timestamp_ratio(out.cues[i].end, ratio)?
+        let scaled_spans: Vec<TextSpan> = scale_spans_ratio(out.cues[i].spans, ratio)?
+        out.cues[i].spans = move scaled_spans
+    }
+    for i in 0u64..out.notes.len() {
+        if out.notes[i].start is .Some(st) {
+            out.notes[i].start = .Some(scale_timestamp_ratio(st, ratio)?)
+        }
+        if out.notes[i].end is .Some(en) {
+            out.notes[i].end = .Some(scale_timestamp_ratio(en, ratio)?)
+        }
+    }
+    out
+}
+
+/// Composite sort key for stable ordering by `(start.ms, end.ms)`.
+@derive(Copy, Eq, Ord)
+priv struct CueSortKey {
+    start_ms: u64,
+    end_ms: u64,
+}
+
+/// Return a copy of `track` with cues stably sorted by `(start, end)`.
+pub fn sort_cues(track: SubtitleTrack) -> SubtitleTrack {
+    let out: SubtitleTrack = track.clone()
+    out.cues.sort_by_key { c => CueSortKey { start_ms: c.start.ms, end_ms: c.end.ms } }
+    out
+}
+
+/// Entry used by `find_overlaps` for `O(n log n + k)` sweep-line overlap detection.
+@derive(Copy, Eq, Ord)
+priv struct IntervalEntry {
+    start_ms: u64,
+    end_ms: u64,
+    orig_idx: u64,
+}
+
+@derive(Copy, Eq, Ord)
+priv struct IndexPairKey {
+    first: u64,
+    second: u64,
+}
+
+/// Detect all overlapping cue pairs `(i, j)` (`i < j`, referencing original indices in `track.cues`)
+/// where intervals `[start, end)` strictly overlap (`start_i < end_j && start_j < end_i`).
+pub fn find_overlaps(track: SubtitleTrack) -> Vec<(u64, u64)> {
+    let n: u64 = track.cues.len()
+    let entries: Vec<IntervalEntry> = Vec.with_capacity<IntervalEntry>(n)
+    for i in 0u64..n {
+        if track.cues.get_view(i) is .Some(c) {
+            if c.end.ms > c.start.ms {
+                entries.push(IntervalEntry { start_ms: c.start.ms, end_ms: c.end.ms, orig_idx: i })
+            }
+        }
+    }
+    entries.sort_by_key { e => e }
+
+    let pairs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let m: u64 = entries.len()
+    for i in 0u64..m {
+        let a: IntervalEntry = entries[i]
+        let j: u64 = i + 1u64
+        while j < m && entries[j].start_ms < a.end_ms {
+            let b: IntervalEntry = entries[j]
+            let lo: u64 = std.num.min<u64>(a.orig_idx, b.orig_idx)
+            let hi: u64 = std.num.max<u64>(a.orig_idx, b.orig_idx)
+            pairs.push((lo, hi))
+            j += 1u64
+        }
+    }
+    pairs.sort_by_key { p => IndexPairKey { first: p.0, second: p.1 } }
+    pairs
+}
+
+/// Sort cues by `(start, end)` and trim overlapping `end` timestamps so each cue finishes
+/// at least `min_gap_ms` before the next cue's `start` (clamped so `end >= start`).
+pub fn fix_overlaps(track: SubtitleTrack, min_gap_ms: u64) -> SubtitleTrack {
+    let out: SubtitleTrack = sort_cues(track)
+    let n: u64 = out.cues.len()
+    if n < 2u64 { return out }
+    for i in 0u64..(n - 1u64) {
+        let next_start: u64 = out.cues[i + 1u64].start.ms
+        let target_end: u64 = if next_start >= min_gap_ms { next_start - min_gap_ms } else { 0u64 }
+        if out.cues[i].end.ms > target_end {
+            let clamped: u64 = std.num.max<u64>(out.cues[i].start.ms, target_end)
+            out.cues[i].end = Timestamp { ms: clamped }
+        }
+    }
+    out
+}
+
+/// Merge two tracks (combining cues, deduplicated styles and regions, and notes) and stably sort cues by `(start, end)`.
+pub fn merge_tracks(a: SubtitleTrack, b: SubtitleTrack) -> SubtitleTrack {
+    let out: SubtitleTrack = a.clone()
+    for i in 0u64..b.cues.len() {
+        if b.cues.get_view(i) is .Some(c) {
+            out.cues.push(c.to_owned())
+        }
+    }
+    for i in 0u64..b.styles.len() {
+        if b.styles.get_view(i) is .Some(st) {
+            if !out.styles.contains(st) {
+                out.styles.push(st.to_owned())
+            }
+        }
+    }
+    for i in 0u64..b.regions.len() {
+        if b.regions.get_view(i) is .Some(reg) {
+            let exists: bool = for j in 0u64..out.regions.len() {
+                if out.regions.get_view(j) is .Some(existing) {
+                    if existing.id == reg.id {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !exists {
+                out.regions.push(reg.to_owned())
+            }
+        }
+    }
+    for i in 0u64..b.notes.len() {
+        if b.notes.get_view(i) is .Some(note) {
+            out.notes.push(note.to_owned())
+        }
+    }
+    sort_cues(out)
+}
+
+/// Split `track` into `(before, after)` at `split_at`.
+/// Cues straddling `split_at` (`start < split_at < end`) are clipped across both halves
+/// (`[start, split_at]` in `before` and `[split_at, end]` in `after`).
+pub fn split_by_time(track: SubtitleTrack, split_at: Timestamp) -> (SubtitleTrack, SubtitleTrack) {
+    let before: SubtitleTrack = SubtitleTrack {
+        cues: Vec.new<Cue>(),
+        styles: track.styles.clone(),
+        regions: track.regions.clone(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: track.metadata.clone(),
+    }
+    let after: SubtitleTrack = SubtitleTrack {
+        cues: Vec.new<Cue>(),
+        styles: track.styles.clone(),
+        regions: track.regions.clone(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: track.metadata.clone(),
+    }
+
+    for i in 0u64..track.cues.len() {
+        if track.cues.get_view(i) is .Some(c) {
+            if c.end.ms <= split_at.ms {
+                before.cues.push(c.to_owned())
+            } else if c.start.ms >= split_at.ms {
+                after.cues.push(c.to_owned())
+            } else {
+                // Cue straddles `split_at`.
+                let left_cue: Cue = c.to_owned()
+                left_cue.end = split_at
+                before.cues.push(move left_cue)
+
+                let right_cue: Cue = c.to_owned()
+                right_cue.start = split_at
+                after.cues.push(move right_cue)
+            }
+        }
+    }
+    (before, after)
+}
+
+/// Extract all cues overlapping `[from, to]`, clamping their `[start, end]` timestamps to `[from, to]`.
+pub fn slice_range(track: SubtitleTrack, from: Timestamp, to: Timestamp) -> SubtitleTrack fails { SubtitleError } {
+    if from.ms > to.ms {
+        fail .InvalidTimeRange
+    }
+    let out: SubtitleTrack = SubtitleTrack {
+        cues: Vec.new<Cue>(),
+        styles: track.styles.clone(),
+        regions: track.regions.clone(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: track.metadata.clone(),
+    }
+    for i in 0u64..track.cues.len() {
+        if track.cues.get_view(i) is .Some(c) {
+            if c.end.ms > from.ms && c.start.ms < to.ms {
+                let clipped: Cue = c.to_owned()
+                clipped.start = Timestamp { ms: std.num.max<u64>(c.start.ms, from.ms) }
+                clipped.end = Timestamp { ms: std.num.min<u64>(c.end.ms, to.ms) }
+                out.cues.push(move clipped)
+            }
+        }
+    }
+    out
+}
+
+/// Extract all cues overlapping `[from, to]`, clamped and rebased so `from` becomes `00:00:00.000`.
+pub fn slice_range_rebased(track: SubtitleTrack, from: Timestamp, to: Timestamp) -> SubtitleTrack fails { SubtitleError } {
+    let sliced: SubtitleTrack = slice_range(track, from, to)?
+    if from.ms == 0u64 {
+        return sliced
+    }
+    for i in 0u64..sliced.cues.len() {
+        sliced.cues[i].start = Timestamp { ms: sliced.cues[i].start.ms - from.ms }
+        sliced.cues[i].end = Timestamp { ms: sliced.cues[i].end.ms - from.ms }
+    }
+    sliced
+}
+
+/// Return the indices of all cues active at timestamp `t` (half-open interval `[start, end)`).
+pub fn cue_at(track: SubtitleTrack, t: Timestamp) -> Vec<u64> {
+    let active: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..track.cues.len() {
+        if track.cues.get_view(i) is .Some(c) {
+            if c.start.ms <= t.ms && t.ms < c.end.ms {
+                active.push(i)
+            }
+        }
+    }
+    active
+}
+
+// --- Broadcast Subtitle QA Validator ---
+
+/// Threshold configuration for `validate_track` (defaults follow Netflix/BBC broadcast guidelines).
+@derive(Copy, Eq, Show)
+pub struct ValidationOptions {
+    /// Minimum acceptable cue duration in milliseconds (default `500 ms`).
+    pub min_duration_ms: u64,
+    /// Maximum acceptable cue duration in milliseconds (default `7000 ms`).
+    pub max_duration_ms: u64,
+    /// Maximum acceptable reading speed in characters per second (default `20.0` CPS).
+    pub max_cps: f64,
+    /// Maximum Unicode characters per visual line (default `42`).
+    pub max_line_chars: u64,
+    /// Maximum visual lines per cue (default `2`).
+    pub max_lines_per_cue: u64,
+    /// Whether to detect and emit warnings for overlapping cues (default `true`).
+    pub check_overlaps: bool,
+}
+
+/// Construct default broadcast QA validation options (`500..=7000 ms`, `<= 20.0` CPS, `<= 42` chars/line, `<= 2` lines).
+pub fn ValidationOptions.default_opts() -> ValidationOptions {
+    ValidationOptions {
+        min_duration_ms: 500u64,
+        max_duration_ms: 7_000u64,
+        max_cps: 20.0,
+        max_line_chars: 42u64,
+        max_lines_per_cue: 2u64,
+        check_overlaps: true,
+    }
+}
+
+/// Non-fatal quality-assurance warning produced by `validate_track`.
+@derive(Eq, Show)
+pub enum ValidationWarning {
+    /// Cue has `end <= start` (zero or negative duration).
+    InvalidTiming { pub cue_index: u64, pub start: Timestamp, pub end: Timestamp },
+    /// Cue plain text is empty or contains only whitespace.
+    EmptyText { pub cue_index: u64 },
+    /// Cue duration is below `min_duration_ms`.
+    TooShort { pub cue_index: u64, pub duration_ms: u64, pub min_ms: u64 },
+    /// Cue duration exceeds `max_duration_ms`.
+    TooLong { pub cue_index: u64, pub duration_ms: u64, pub max_ms: u64 },
+    /// Reading speed in characters per second exceeds `max_cps`.
+    ReadingSpeedTooFast { pub cue_index: u64, pub cps: f64, pub max_cps: f64, pub chars: u64, pub duration_ms: u64 },
+    /// Visual line `line_index` exceeds `max_line_chars` Unicode characters.
+    LineTooLong { pub cue_index: u64, pub line_index: u64, pub chars: u64, pub max_chars: u64 },
+    /// Cue has more than `max_lines_per_cue` visual lines.
+    TooManyLines { pub cue_index: u64, pub lines: u64, pub max_lines: u64 },
+    /// Cue `first_cue` and `second_cue` overlap in time.
+    Overlap { pub first_cue: u64, pub second_cue: u64 },
+    /// Cue references a WebVTT `region:` identifier not declared in `track.regions`.
+    UnknownRegion { pub cue_index: u64, pub region_id: str },
+}
+
+/// Validate a `SubtitleTrack` against broadcast/accessibility rules (`end <= start`, min/max duration,
+/// reading speed CPS, max characters per line, max lines per cue, overlaps, and unknown WebVTT regions).
+pub fn validate_track(track: SubtitleTrack, opts: ValidationOptions) -> Vec<ValidationWarning> {
+    let warnings: Vec<ValidationWarning> = Vec.new<ValidationWarning>()
+
+    for ci in 0u64..track.cues.len() {
+        if track.cues.get_view(ci) is .Some(cue) {
+            // 1. Timing validity and duration bounds.
+            let valid_dur: bool = cue.end.ms > cue.start.ms
+            let dur_ms: u64 = if valid_dur { cue.end.ms - cue.start.ms } else { 0u64 }
+            if !valid_dur {
+                warnings.push(.InvalidTiming { cue_index: ci, start: cue.start, end: cue.end })
+            } else {
+                if opts.min_duration_ms > 0u64 && dur_ms < opts.min_duration_ms {
+                    warnings.push(.TooShort { cue_index: ci, duration_ms: dur_ms, min_ms: opts.min_duration_ms })
+                }
+                if opts.max_duration_ms > 0u64 && dur_ms > opts.max_duration_ms {
+                    warnings.push(.TooLong { cue_index: ci, duration_ms: dur_ms, max_ms: opts.max_duration_ms })
+                }
+            }
+
+            // 2. Plain text inspection (Unicode scalar count per line, total non-newline chars for CPS).
+            let plain: str = cue.plain_text()
+            let trimmed: view str = std.text.trim_view(plain)
+            if trimmed.is_empty() {
+                warnings.push(.EmptyText { cue_index: ci })
+            } else {
+                let total_chars: u64 = 0u64
+                let line_idx: u64 = 0u64
+                let cur_line_chars: u64 = 0u64
+                for ch in plain.chars() {
+                    if ch == 10u32 {
+                        if opts.max_line_chars > 0u64 && cur_line_chars > opts.max_line_chars {
+                            warnings.push(.LineTooLong {
+                                cue_index: ci,
+                                line_index: line_idx,
+                                chars: cur_line_chars,
+                                max_chars: opts.max_line_chars,
+                            })
+                        }
+                        line_idx += 1u64
+                        cur_line_chars = 0u64
+                    } else if ch != 13u32 {
+                        cur_line_chars += 1u64
+                        total_chars += 1u64
+                    }
+                }
+                if opts.max_line_chars > 0u64 && cur_line_chars > opts.max_line_chars {
+                    warnings.push(.LineTooLong {
+                        cue_index: ci,
+                        line_index: line_idx,
+                        chars: cur_line_chars,
+                        max_chars: opts.max_line_chars,
+                    })
+                }
+                let num_lines: u64 = line_idx + 1u64
+                if opts.max_lines_per_cue > 0u64 && num_lines > opts.max_lines_per_cue {
+                    warnings.push(.TooManyLines { cue_index: ci, lines: num_lines, max_lines: opts.max_lines_per_cue })
+                }
+
+                // 3. Reading speed (CPS = chars / duration_sec).
+                if valid_dur && opts.max_cps > 0.0 && std.f64.is_finite(opts.max_cps) {
+                    let cps: f64 = (total_chars.to_f64() * 1000.0) / dur_ms.to_f64()
+                    if cps > opts.max_cps {
+                        warnings.push(.ReadingSpeedTooFast {
+                            cue_index: ci,
+                            cps,
+                            max_cps: opts.max_cps,
+                            chars: total_chars,
+                            duration_ms: dur_ms,
+                        })
+                    }
+                }
+            }
+
+            // 4. WebVTT region reference check.
+            if cue.settings.r#region is .Some(rid) {
+                if !rid.is_empty() {
+                    let found_reg: bool = for ri in 0u64..track.regions.len() {
+                        if track.regions.get_view(ri) is .Some(reg) {
+                            if reg.id == rid {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if !found_reg {
+                        warnings.push(.UnknownRegion { cue_index: ci, region_id: rid.clone() })
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Overlap check.
+    if opts.check_overlaps {
+        let overlaps: Vec<(u64, u64)> = find_overlaps(track)
+        for i in 0u64..overlaps.len() {
+            let pair: (u64, u64) = overlaps[i]
+            warnings.push(.Overlap { first_cue: pair.0, second_cue: pair.1 })
+        }
+    }
+
+    warnings
+}
+
+// --- RFC 8259 JSON Export via `std.json.Writer` ---
+
+priv fn write_json_str_vec(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for i in 0u64..items.len() {
+        if items.get_view(i) is .Some(s) {
+            w.str(s)
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_json_spans(mut w: std.json.Writer, spans: Vec<TextSpan>) {
+    w.begin_array()
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            w.begin_object()
+            match sp {
+                .Text(s) => {
+                    w.field_str("type", "text")
+                    w.field_str("text", s)
+                },
+                .Bold(ch) => {
+                    w.field_str("type", "bold")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .Italic(ch) => {
+                    w.field_str("type", "italic")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .Underline(ch) => {
+                    w.field_str("type", "underline")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .Strike(ch) => {
+                    w.field_str("type", "strike")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .Class { classes, children } => {
+                    w.field_str("type", "class")
+                    w.key("classes")
+                    write_json_str_vec(mut w, classes)
+                    w.key("children")
+                    write_json_spans(mut w, children)
+                },
+                .Voice { speaker, classes, children } => {
+                    w.field_str("type", "voice")
+                    w.field_str("speaker", speaker)
+                    w.key("classes")
+                    write_json_str_vec(mut w, classes)
+                    w.key("children")
+                    write_json_spans(mut w, children)
+                },
+                .Lang { lang, classes, children } => {
+                    w.field_str("type", "lang")
+                    w.field_str("lang", lang)
+                    w.key("classes")
+                    write_json_str_vec(mut w, classes)
+                    w.key("children")
+                    write_json_spans(mut w, children)
+                },
+                .Ruby(ch) => {
+                    w.field_str("type", "ruby")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .RubyText(ch) => {
+                    w.field_str("type", "rt")
+                    w.key("children")
+                    write_json_spans(mut w, ch)
+                },
+                .FontColor { color, children } => {
+                    w.field_str("type", "font_color")
+                    w.field_str("color", color)
+                    w.key("children")
+                    write_json_spans(mut w, children)
+                },
+                .InlineTimestamp(ts) => {
+                    w.field_str("type", "timestamp")
+                    w.field_u64("ms", ts.ms)
+                    w.field_str("vtt", ts.format_vtt())
+                },
+                .AssOverride(raw) => {
+                    w.field_str("type", "ass_override")
+                    w.field_str("raw", raw)
+                },
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_json_cue_settings(mut w: std.json.Writer, s: CueSettings) {
+    w.begin_object()
+    if s.vertical is .Some(v) {
+        w.field_str("vertical", v.as_vtt())
+    } else {
+        w.field_null("vertical")
+    }
+    if s.line is .Some(ls) {
+        w.key("line")
+        w.begin_object()
+        match ls.value {
+            .Percent(p) => {
+                w.field_str("kind", "percent")
+                w.field_f64("value", p)
+            },
+            .Number(n) => {
+                w.field_str("kind", "number")
+                w.field_i64("value", n)
+            },
+            .Auto => {
+                w.field_str("kind", "auto")
+            },
+        }
+        if ls.align is .Some(a) { w.field_str("align", a.as_vtt()) } else { w.field_null("align") }
+        w.end_object()
+    } else {
+        w.field_null("line")
+    }
+    if s.position is .Some(ps) {
+        w.key("position")
+        w.begin_object()
+        w.field_f64("value", ps.value)
+        if ps.align is .Some(a) { w.field_str("align", a.as_vtt()) } else { w.field_null("align") }
+        w.end_object()
+    } else {
+        w.field_null("position")
+    }
+    if s.size is .Some(sz) { w.field_f64("size", sz) } else { w.field_null("size") }
+    if s.align is .Some(a) { w.field_str("align", a.as_vtt()) } else { w.field_null("align") }
+    if s.r#region is .Some(rid) { w.field_str("region", rid) } else { w.field_null("region") }
+    if s.srt_coords is .Some(c) {
+        w.key("srt_coords")
+        w.begin_object()
+        w.field_i64("x1", c.x1)
+        w.field_i64("x2", c.x2)
+        w.field_i64("y1", c.y1)
+        w.field_i64("y2", c.y2)
+        w.end_object()
+    } else {
+        w.field_null("srt_coords")
+    }
+    w.end_object()
+}
+
+/// Serialize a `SubtitleTrack` to compact RFC 8259 JSON via `std.json.Writer`.
+pub fn to_json(track: SubtitleTrack) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("format", track.metadata.source_format.name())
+
+    // Metadata
+    w.key("metadata")
+    w.begin_object()
+    if track.metadata.title is .Some(t) { w.field_str("title", t) } else { w.field_null("title") }
+    if track.metadata.script_type is .Some(st) { w.field_str("script_type", st) } else { w.field_null("script_type") }
+    if track.metadata.play_res_x is .Some(x) { w.field_u64("play_res_x", x) } else { w.field_null("play_res_x") }
+    if track.metadata.play_res_y is .Some(y) { w.field_u64("play_res_y", y) } else { w.field_null("play_res_y") }
+    if track.metadata.wrap_style is .Some(ws) { w.field_i64("wrap_style", ws) } else { w.field_null("wrap_style") }
+    w.key("extra")
+    w.begin_object()
+    for i in 0u64..track.metadata.extra.len() {
+        if track.metadata.extra.get_view(i) is .Some(pair) {
+            w.field_str(pair.0, pair.1)
+        }
+    }
+    w.end_object()
+    w.end_object()
+
+    // Regions
+    w.key("regions")
+    w.begin_array()
+    for i in 0u64..track.regions.len() {
+        if track.regions.get_view(i) is .Some(r) {
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_f64("width_pct", r.width_pct)
+            w.field_u64("lines", r.lines)
+            w.field_f64("region_anchor_x", r.region_anchor.x_pct)
+            w.field_f64("region_anchor_y", r.region_anchor.y_pct)
+            w.field_f64("viewport_anchor_x", r.viewport_anchor.x_pct)
+            w.field_f64("viewport_anchor_y", r.viewport_anchor.y_pct)
+            w.field_str("scroll", if r.scroll is .Up { "up" } else { "none" })
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    // Styles
+    w.key("styles")
+    w.begin_array()
+    for i in 0u64..track.styles.len() {
+        if track.styles.get_view(i) is .Some(sb) {
+            w.begin_object()
+            match sb {
+                .VttCss(css) => {
+                    w.field_str("kind", "vtt_css")
+                    w.field_str("css", css)
+                },
+                .Ass(st) => {
+                    w.field_str("kind", "ass")
+                    w.field_str("name", st.name)
+                    w.field_str("fontname", st.fontname)
+                    w.field_f64("fontsize", st.fontsize)
+                    w.field_str("primary_colour", st.primary_colour.format())
+                    w.field_str("secondary_colour", st.secondary_colour.format())
+                    w.field_str("outline_colour", st.outline_colour.format())
+                    w.field_str("back_colour", st.back_colour.format())
+                    w.field_bool("bold", st.bold)
+                    w.field_bool("italic", st.italic)
+                    w.field_bool("underline", st.underline)
+                    w.field_bool("strikeout", st.strikeout)
+                    w.field_i64("alignment", st.alignment)
+                },
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    // Notes
+    w.key("notes")
+    w.begin_array()
+    for i in 0u64..track.notes.len() {
+        if track.notes.get_view(i) is .Some(n) {
+            w.begin_object()
+            w.field_str("text", n.text)
+            if n.before_cue is .Some(bc) { w.field_u64("before_cue", bc) } else { w.field_null("before_cue") }
+            if n.start is .Some(st) { w.field_u64("start_ms", st.ms) } else { w.field_null("start_ms") }
+            if n.end is .Some(en) { w.field_u64("end_ms", en.ms) } else { w.field_null("end_ms") }
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    // Cues
+    w.key("cues")
+    w.begin_array()
+    for i in 0u64..track.cues.len() {
+        if track.cues.get_view(i) is .Some(c) {
+            w.begin_object()
+            if c.id is .Some(cid) { w.field_str("id", cid) } else { w.field_null("id") }
+            w.field_u64("start_ms", c.start.ms)
+            w.field_u64("end_ms", c.end.ms)
+            w.field_str("start_vtt", c.start.format_vtt())
+            w.field_str("end_vtt", c.end.format_vtt())
+            w.field_u64("duration_ms", c.duration_ms())
+            if c.style_name is .Some(sn) { w.field_str("style_name", sn) } else { w.field_null("style_name") }
+            if c.speaker is .Some(spk) { w.field_str("speaker", spk) } else { w.field_null("speaker") }
+            w.field_i64("layer", c.layer)
+            w.key("settings")
+            write_json_cue_settings(mut w, c.settings)
+            w.field_str("plain_text", c.plain_text())
+            w.key("spans")
+            write_json_spans(mut w, c.spans)
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

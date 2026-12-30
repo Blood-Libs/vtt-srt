@@ -1,0 +1,1074 @@
+/// SubStation Alpha / Advanced SubStation Alpha (`.ass` / `.ssa` v4+) parser and canonical writer.
+/// Supports `[Script Info]`, `[V4+ Styles]` / `[V4 Styles]` (dynamic `Format:` columns and
+/// `&HAABBGGRR` colors), `[Events]` (dynamic `Format:` column order, `Dialogue:` and `Comment:`,
+/// comma preservation in the final `Text` field, `\N`/`\n`/`\h` escapes, and override tags
+/// `{\b1}`, `{\i1}`, `{\u1}`, `{\s1}`, `{\an1..9}`, `{\pos(x,y)}`, `{\r}`).
+namespace vtt_srt
+
+@derive(Copy, Eq)
+priv enum AssSection {
+    None,
+    ScriptInfo,
+    Styles,
+    Events,
+    Other,
+}
+
+priv fn lowercase_ascii_trimmed(bytes: [u8], start: u64, end: u64) -> str {
+    let (s, e) = trim_ht_bounds(bytes, start, end)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Split comma-separated fields from `bytes[start..end]`, making at most `max_splits` splits
+/// so that the final column (`Text` in `[Events]`) preserves all remaining commas verbatim.
+priv fn split_csv_limited(bytes: [u8], start: u64, end: u64, max_splits: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let cur: u64 = start
+    let splits: u64 = 0u64
+    let i: u64 = start
+    while i < end && splits < max_splits {
+        if bytes[i] == 44u8 {
+            out.push((cur, i))
+            cur = i + 1u64
+            splits += 1u64
+        }
+        i += 1u64
+    }
+    out.push((cur, end))
+    out
+}
+
+/// Parse an ASS `Format:` column header line into lowercase trimmed column names.
+priv fn parse_ass_format_cols(bytes: [u8], start: u64, end: u64) -> Vec<str> {
+    let cols: Vec<str> = Vec.new<str>()
+    let cur: u64 = start
+    for i in start..=end {
+        if i == end || bytes[i] == 44u8 {
+            cols.push(lowercase_ascii_trimmed(bytes, cur, i))
+            cur = i + 1u64
+        }
+    }
+    cols
+}
+
+priv fn default_ass_style_cols() -> Vec<str> {
+    let cols: Vec<str> = Vec.with_capacity<str>(23u64)
+    cols.push("name")
+    cols.push("fontname")
+    cols.push("fontsize")
+    cols.push("primarycolour")
+    cols.push("secondarycolour")
+    cols.push("outlinecolour")
+    cols.push("backcolour")
+    cols.push("bold")
+    cols.push("italic")
+    cols.push("underline")
+    cols.push("strikeout")
+    cols.push("scalex")
+    cols.push("scaley")
+    cols.push("spacing")
+    cols.push("angle")
+    cols.push("borderstyle")
+    cols.push("outline")
+    cols.push("shadow")
+    cols.push("alignment")
+    cols.push("marginl")
+    cols.push("marginr")
+    cols.push("marginv")
+    cols.push("encoding")
+    cols
+}
+
+priv fn default_ass_event_cols() -> Vec<str> {
+    let cols: Vec<str> = Vec.with_capacity<str>(10u64)
+    cols.push("layer")
+    cols.push("start")
+    cols.push("end")
+    cols.push("style")
+    cols.push("name")
+    cols.push("marginl")
+    cols.push("marginr")
+    cols.push("marginv")
+    cols.push("effect")
+    cols.push("text")
+    cols
+}
+
+priv fn parse_ass_bool(raw: [u8]) -> bool {
+    let (s, e) = trim_ht_bounds(raw, 0u64, raw.len())
+    let t: [u8] = raw[s..e]
+    bytes_eq(t, "-1") || bytes_eq(t, "1") || ascii_eq_ignore_case(t, "true")
+}
+
+priv fn parse_ass_i64_or(bytes: [u8], s: u64, e: u64, fallback: i64) -> i64 {
+    let (ts, te) = trim_ht_bounds(bytes, s, e)
+    if ts >= te { return fallback }
+    let txt: str = owned_slice_str(bytes, ts, te)
+    std.text.parse_i64(txt) ?? fallback
+}
+
+priv fn parse_ass_f64_or(bytes: [u8], s: u64, e: u64, fallback: f64) -> f64 {
+    let (ts, te) = trim_ht_bounds(bytes, s, e)
+    if ts >= te { return fallback }
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64_bytes(bytes[ts..te])
+    if r is .Ok(v) {
+        if std.f64.is_finite(v) { v } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn parse_ass_style_line(
+    bytes: [u8],
+    val_s: u64,
+    val_e: u64,
+    cols: Vec<str>,
+    line_no: u64,
+) -> AssStyle fails { SubtitleError } {
+    let max_splits: u64 = if cols.len() > 0u64 { cols.len() - 1u64 } else { 0u64 }
+    let fields: Vec<(u64, u64)> = split_csv_limited(bytes, val_s, val_e, max_splits)
+    let st: AssStyle = AssStyle.default_style()
+    let n: u64 = std.num.min<u64>(cols.len(), fields.len())
+
+    for idx in 0u64..n {
+        let (fs, fe) = fields[idx]
+        let (ts, te) = trim_ht_bounds(bytes, fs, fe)
+        if cols.get_view(idx) is .Some(col) {
+            if col == "name" {
+                st.name = owned_slice_str(bytes, ts, te)
+            } else if col == "fontname" {
+                st.fontname = owned_slice_str(bytes, ts, te)
+            } else if col == "fontsize" {
+                st.fontsize = parse_ass_f64_or(bytes, ts, te, 20.0)
+            } else if col == "primarycolour" {
+                let cstr: str = owned_slice_str(bytes, ts, te)
+                let cr: Result<AssColor, SubtitleError> = try AssColor.parse(cstr)
+                if cr is .Ok(c) { st.primary_colour = c } else { fail .InvalidAssLine { line: line_no } }
+            } else if col == "secondarycolour" {
+                let cstr: str = owned_slice_str(bytes, ts, te)
+                let cr: Result<AssColor, SubtitleError> = try AssColor.parse(cstr)
+                if cr is .Ok(c) { st.secondary_colour = c } else { fail .InvalidAssLine { line: line_no } }
+            } else if col == "outlinecolour" || col == "tertiarycolour" {
+                let cstr: str = owned_slice_str(bytes, ts, te)
+                let cr: Result<AssColor, SubtitleError> = try AssColor.parse(cstr)
+                if cr is .Ok(c) { st.outline_colour = c } else { fail .InvalidAssLine { line: line_no } }
+            } else if col == "backcolour" {
+                let cstr: str = owned_slice_str(bytes, ts, te)
+                let cr: Result<AssColor, SubtitleError> = try AssColor.parse(cstr)
+                if cr is .Ok(c) { st.back_colour = c } else { fail .InvalidAssLine { line: line_no } }
+            } else if col == "bold" {
+                st.bold = parse_ass_bool(bytes[ts..te])
+            } else if col == "italic" {
+                st.italic = parse_ass_bool(bytes[ts..te])
+            } else if col == "underline" {
+                st.underline = parse_ass_bool(bytes[ts..te])
+            } else if col == "strikeout" {
+                st.strikeout = parse_ass_bool(bytes[ts..te])
+            } else if col == "scalex" {
+                st.scale_x = parse_ass_f64_or(bytes, ts, te, 100.0)
+            } else if col == "scaley" {
+                st.scale_y = parse_ass_f64_or(bytes, ts, te, 100.0)
+            } else if col == "spacing" {
+                st.spacing = parse_ass_f64_or(bytes, ts, te, 0.0)
+            } else if col == "angle" {
+                st.angle = parse_ass_f64_or(bytes, ts, te, 0.0)
+            } else if col == "borderstyle" {
+                st.border_style = parse_ass_i64_or(bytes, ts, te, 1i64)
+            } else if col == "outline" {
+                st.outline = parse_ass_f64_or(bytes, ts, te, 2.0)
+            } else if col == "shadow" {
+                st.shadow = parse_ass_f64_or(bytes, ts, te, 2.0)
+            } else if col == "alignment" {
+                st.alignment = parse_ass_i64_or(bytes, ts, te, 2i64)
+            } else if col == "marginl" {
+                st.margin_l = parse_ass_i64_or(bytes, ts, te, 10i64)
+            } else if col == "marginr" {
+                st.margin_r = parse_ass_i64_or(bytes, ts, te, 10i64)
+            } else if col == "marginv" {
+                st.margin_v = parse_ass_i64_or(bytes, ts, te, 10i64)
+            } else if col == "encoding" {
+                st.encoding = parse_ass_i64_or(bytes, ts, te, 1i64)
+            }
+        }
+    }
+    st
+}
+
+// --- ASS Inline Override & Escape Decoder (`\N`, `\n`, `\h`, `{\b1}`, `{\i1}`, `{\u1}`, `{\s1}`, `{\an1..9}`, `{\pos(x,y)}`) ---
+
+@derive(Copy, Eq, Show)
+priv enum AssInlineStyle {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+}
+
+priv struct AssStyleFrame {
+    style: AssInlineStyle,
+    children: Vec<TextSpan>,
+}
+
+priv fn ass_frame_to_span(move frame: AssStyleFrame) -> TextSpan {
+    let AssStyleFrame { style, children } = move frame
+    match style {
+        .Bold => .Bold(move children),
+        .Italic => .Italic(move children),
+        .Underline => .Underline(move children),
+        .Strike => .Strike(move children),
+    }
+}
+
+priv fn ass_push_span(mut root: Vec<TextSpan>, mut frames: Vec<AssStyleFrame>, move sp: TextSpan) {
+    let flen: u64 = frames.len()
+    if flen == 0u64 {
+        root.push(move sp)
+    } else {
+        frames[flen - 1u64].children.push(move sp)
+    }
+}
+
+priv fn ass_flush_text(mut text_buf: std.bytes.Bytes, mut root: Vec<TextSpan>, mut frames: Vec<AssStyleFrame>) {
+    if text_buf.is_empty() { return }
+    let s: str = text_buf.to_str() ?? ""
+    text_buf.clear()
+    if !s.is_empty() {
+        ass_push_span(mut root, mut frames, .Text(move s))
+    }
+}
+
+priv fn ass_has_open_style(frames: Vec<AssStyleFrame>, target: AssInlineStyle) -> bool {
+    for i in 0u64..frames.len() {
+        if frames.get_view(i) is .Some(fr) {
+            if fr.style == target { return true }
+        }
+    }
+    false
+}
+
+priv fn ass_close_style(
+    mut text_buf: std.bytes.Bytes,
+    mut root: Vec<TextSpan>,
+    mut frames: Vec<AssStyleFrame>,
+    target: AssInlineStyle,
+) {
+    let match_idx: Option<u64> = .None
+    let k: u64 = frames.len()
+    while k > 0u64 {
+        k -= 1u64
+        if frames.get_view(k) is .Some(fr) {
+            if fr.style == target {
+                match_idx = .Some(k)
+                break
+            }
+        }
+    }
+    let .Some(target_idx) = match_idx else { return }
+    ass_flush_text(mut text_buf, mut root, mut frames)
+    // Close inner frames, close target frame, and re-open inner styles that remain active.
+    let reopen: Vec<AssInlineStyle> = Vec.new<AssInlineStyle>()
+    while frames.len() > target_idx + 1u64 {
+        let popped: Result<AssStyleFrame, NotFound> = try frames.pop()
+        if popped is .Ok(fr) {
+            let st: AssInlineStyle = fr.style
+            let sp: TextSpan = ass_frame_to_span(move fr)
+            ass_push_span(mut root, mut frames, move sp)
+            reopen.push(st)
+        }
+    }
+    let target_popped: Result<AssStyleFrame, NotFound> = try frames.pop()
+    if target_popped is .Ok(fr) {
+        let sp: TextSpan = ass_frame_to_span(move fr)
+        ass_push_span(mut root, mut frames, move sp)
+    }
+    let r: u64 = reopen.len()
+    while r > 0u64 {
+        r -= 1u64
+        frames.push(AssStyleFrame { style: reopen[r], children: Vec.new<TextSpan>() })
+    }
+}
+
+priv fn ass_close_all_styles(mut text_buf: std.bytes.Bytes, mut root: Vec<TextSpan>, mut frames: Vec<AssStyleFrame>) {
+    ass_flush_text(mut text_buf, mut root, mut frames)
+    while frames.len() > 0u64 {
+        let popped: Result<AssStyleFrame, NotFound> = try frames.pop()
+        if popped is .Ok(fr) {
+            let sp: TextSpan = ass_frame_to_span(move fr)
+            ass_push_span(mut root, mut frames, move sp)
+        }
+    }
+}
+
+/// Apply ASS numpad alignment (`\an1`..`\an9`) onto WebVTT-compatible `CueSettings`.
+priv fn apply_ass_numpad_alignment(mut settings: CueSettings, an: u64) {
+    // Column: 1/4/7 -> Left, 2/5/8 -> Center, 3/6/9 -> Right
+    let col: u64 = (an - 1u64) % 3u64
+    if col == 0u64 {
+        settings.align = .Some(.Left)
+    } else if col == 1u64 {
+        settings.align = .Some(.Center)
+    } else {
+        settings.align = .Some(.Right)
+    }
+    // Row: 7/8/9 -> top (0%), 4/5/6 -> middle (50%), 1/2/3 -> bottom (default)
+    if an >= 7u64 {
+        settings.line = .Some(LineSetting { value: .Percent(0.0), align: .Some(.Start) })
+    } else if an >= 4u64 {
+        settings.line = .Some(LineSetting { value: .Percent(50.0), align: .Some(.Center) })
+    }
+}
+
+/// Split an ASS override block interior (between `{` and `}`) into individual `\tag...` tokens,
+/// keeping parenthesized arguments (e.g. `\pos(320,240)` or `\t(\fs30)`) intact.
+priv fn split_ass_override_tags(inner: [u8]) -> Vec<(u64, u64)> {
+    let tags: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let n: u64 = inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        if inner[i] != 92u8 {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        i += 1u64
+        let paren_depth: u64 = 0u64
+        while i < n {
+            let ch: u8 = inner[i]
+            if ch == 40u8 {
+                paren_depth += 1u64
+            } else if ch == 41u8 && paren_depth > 0u64 {
+                paren_depth -= 1u64
+            } else if ch == 92u8 && paren_depth == 0u64 {
+                break
+            }
+            i += 1u64
+        }
+        tags.push((start, i))
+    }
+    tags
+}
+
+/// Decode ASS dialogue text (with `\N`, `\n`, `\h`, and `{...}` override blocks)
+/// into structured `Vec<TextSpan>` plus extracted `CueSettings` (e.g. from `\an1..9`).
+pub fn parse_ass_text(raw: str) -> (Vec<TextSpan>, CueSettings) {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let root: Vec<TextSpan> = Vec.new<TextSpan>()
+    let frames: Vec<AssStyleFrame> = Vec.new<AssStyleFrame>()
+    let text_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let settings: CueSettings = CueSettings.empty()
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = bytes[i + 1u64]
+            if nxt == 78u8 || nxt == 110u8 {
+                // \N (hard break) or \n (soft break) -> '\n'
+                text_buf.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 104u8 {
+                // \h -> U+00A0 NO-BREAK SPACE
+                text_buf.push_byte(0xC2u8)
+                text_buf.push_byte(0xA0u8)
+                i += 2u64
+                continue
+            }
+            text_buf.push_byte(b)
+            i += 1u64
+        } else if b == 123u8 {
+            // Find matching `}` for ASS override block `{...}`.
+            let close_rb: Option<u64> = .None
+            for j in (i + 1u64)..n {
+                if bytes[j] == 125u8 {
+                    close_rb = .Some(j)
+                    break
+                }
+            }
+            let .Some(rb) = close_rb else {
+                text_buf.push_byte(123u8)
+                i += 1u64
+                continue
+            }
+            let inner: [u8] = bytes[(i + 1u64)..rb]
+            let tag_ranges: Vec<(u64, u64)> = split_ass_override_tags(inner)
+            if tag_ranges.len() == 0u64 {
+                // Pure comment block `{comment without backslash}` — keep preserved as override.
+                ass_flush_text(mut text_buf, mut root, mut frames)
+                ass_push_span(mut root, mut frames, .AssOverride(owned_slice_str(bytes, i, rb + 1u64)))
+                i = rb + 1u64
+                continue
+            }
+
+            let passthrough: std.bytes.Bytes = std.bytes.Bytes.new()
+            for ti in 0u64..tag_ranges.len() {
+                let (ts, te) = tag_ranges[ti]
+                let tag: [u8] = inner[ts..te]
+                let tlen: u64 = tag.len()
+
+                // Check simple inline formatting toggle tags: \b0 / \b1 / \b<weight>, \i0/\i1, \u0/\u1, \s0/\s1
+                if tlen >= 2u64 && tag[1u64] == 98u8 && (tlen == 2u64 || is_ascii_digit(tag[2u64])) {
+                    // \b or \b0 / \b1 / \b700
+                    let on: bool = if tlen == 2u64 {
+                        false
+                    } else {
+                        let arg_s: str = owned_slice_str(tag, 2u64, tlen)
+                        let w: u64 = std.text.parse_u64(arg_s) ?? 0u64
+                        w != 0u64
+                    }
+                    if on {
+                        if !ass_has_open_style(frames, .Bold) && frames.len() < 32u64 {
+                            ass_flush_text(mut text_buf, mut root, mut frames)
+                            frames.push(AssStyleFrame { style: .Bold, children: Vec.new<TextSpan>() })
+                        }
+                    } else {
+                        ass_close_style(mut text_buf, mut root, mut frames, .Bold)
+                    }
+                } else if tlen == 3u64 && tag[1u64] == 105u8 && (tag[2u64] == 48u8 || tag[2u64] == 49u8) {
+                    // \i0 or \i1
+                    if tag[2u64] == 49u8 {
+                        if !ass_has_open_style(frames, .Italic) && frames.len() < 32u64 {
+                            ass_flush_text(mut text_buf, mut root, mut frames)
+                            frames.push(AssStyleFrame { style: .Italic, children: Vec.new<TextSpan>() })
+                        }
+                    } else {
+                        ass_close_style(mut text_buf, mut root, mut frames, .Italic)
+                    }
+                } else if tlen == 3u64 && tag[1u64] == 117u8 && (tag[2u64] == 48u8 || tag[2u64] == 49u8) {
+                    // \u0 or \u1
+                    if tag[2u64] == 49u8 {
+                        if !ass_has_open_style(frames, .Underline) && frames.len() < 32u64 {
+                            ass_flush_text(mut text_buf, mut root, mut frames)
+                            frames.push(AssStyleFrame { style: .Underline, children: Vec.new<TextSpan>() })
+                        }
+                    } else {
+                        ass_close_style(mut text_buf, mut root, mut frames, .Underline)
+                    }
+                } else if tlen == 3u64 && tag[1u64] == 115u8 && (tag[2u64] == 48u8 || tag[2u64] == 49u8) {
+                    // \s0 or \s1
+                    if tag[2u64] == 49u8 {
+                        if !ass_has_open_style(frames, .Strike) && frames.len() < 32u64 {
+                            ass_flush_text(mut text_buf, mut root, mut frames)
+                            frames.push(AssStyleFrame { style: .Strike, children: Vec.new<TextSpan>() })
+                        }
+                    } else {
+                        ass_close_style(mut text_buf, mut root, mut frames, .Strike)
+                    }
+                } else if tlen == 4u64 && tag[1u64] == 97u8 && tag[2u64] == 110u8 && tag[3u64] >= 49u8 && tag[3u64] <= 57u8 {
+                    // \an1 .. \an9
+                    let an: u64 = (tag[3u64] - 48u8).to_u64()
+                    apply_ass_numpad_alignment(mut settings, an)
+                    passthrough.push_bytes(tag)
+                } else if tlen >= 2u64 && tag[1u64] == 114u8 {
+                    // \r (reset styles)
+                    ass_close_all_styles(mut text_buf, mut root, mut frames)
+                    passthrough.push_bytes(tag)
+                } else {
+                    // \pos(x,y), \fs, \c, \fad, etc.
+                    passthrough.push_bytes(tag)
+                }
+            }
+
+            if !passthrough.is_empty() {
+                ass_flush_text(mut text_buf, mut root, mut frames)
+                let ov: std.bytes.Bytes = std.bytes.Bytes.with_capacity(passthrough.len() + 2u64)
+                ov.push_byte(123u8)
+                ov.push_bytes(passthrough.view_of())
+                ov.push_byte(125u8)
+                let ov_str: str = ov.to_str() ?? ""
+                ass_push_span(mut root, mut frames, .AssOverride(move ov_str))
+            }
+
+            i = rb + 1u64
+        } else {
+            text_buf.push_byte(b)
+            i += 1u64
+        }
+    }
+
+    ass_close_all_styles(mut text_buf, mut root, mut frames)
+    (root, settings)
+}
+
+// --- Public ASS / SSA v4+ Parser ---
+
+/// Parse an ASS/SSA v4+ document from UTF-8 `src`.
+/// Respects dynamic `[V4+ Styles]` and `[Events]` `Format:` column orderings, preserves
+/// commas inside the final `Text` field, parses `Dialogue:` and `Comment:` lines, and decodes
+/// `\N`/`\n`/`\h` and inline override tags.
+pub fn parse_ass(src: str) -> SubtitleTrack fails { SubtitleError } {
+    let bytes: [u8] = src
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let lines: Vec<LineSpan> = split_lines_spans(bytes)
+    let track: SubtitleTrack = SubtitleTrack.with_format(.Ass)
+
+    let section: AssSection = .None
+    let saw_valid_section: bool = false
+    let style_cols: Vec<str> = default_ass_style_cols()
+    let event_cols: Vec<str> = default_ass_event_cols()
+    let has_event_format: bool = false
+
+    for idx in 0u64..lines.len() {
+        let ls: LineSpan = lines[idx]
+        let (ts, te) = trim_ht_bounds(bytes, ls.start, ls.end)
+        if ts >= te { continue }
+        let line_slice: [u8] = bytes[ts..te]
+
+        // Comment line (`;` or `!:`).
+        if line_slice[0u8.to_u64()] == 59u8 { continue }
+        if line_slice.len() >= 2u64 && line_slice[0u64] == 33u8 && line_slice[1u64] == 58u8 { continue }
+
+        // Section header `[...]`.
+        if line_slice[0u64] == 91u8 && line_slice[line_slice.len() - 1u64] == 93u8 {
+            let sec_name: [u8] = line_slice[1u64..(line_slice.len() - 1u64)]
+            let (ss, se) = trim_ht_bounds(sec_name, 0u64, sec_name.len())
+            let inner_sec: [u8] = sec_name[ss..se]
+            if ascii_eq_ignore_case(inner_sec, "script info") {
+                section = .ScriptInfo
+                saw_valid_section = true
+            } else if ascii_eq_ignore_case(inner_sec, "v4+ styles") || ascii_eq_ignore_case(inner_sec, "v4 styles") {
+                section = .Styles
+                saw_valid_section = true
+            } else if ascii_eq_ignore_case(inner_sec, "events") {
+                section = .Events
+                saw_valid_section = true
+            } else {
+                section = .Other
+            }
+            continue
+        }
+
+        // Split `Key: Value` at first `:`.
+        let colon: Option<u64> = .None
+        for c in ts..te {
+            if bytes[c] == 58u8 {
+                colon = .Some(c)
+                break
+            }
+        }
+        let .Some(cpos) = colon else { continue }
+        let (ks, ke) = trim_ht_bounds(bytes, ts, cpos)
+        let key_slice: [u8] = bytes[ks..ke]
+        // Value starts right after ':' (trimming at most leading horizontal spaces before value).
+        let vs: u64 = cpos + 1u64
+        while vs < ls.end && is_ascii_space_or_tab(bytes[vs]) {
+            vs += 1u64
+        }
+        let ve: u64 = ls.end
+
+        match section {
+            .ScriptInfo => {
+                let (vts, vte) = trim_ht_bounds(bytes, vs, ve)
+                if ascii_eq_ignore_case(key_slice, "title") {
+                    track.metadata.title = .Some(owned_slice_str(bytes, vts, vte))
+                } else if ascii_eq_ignore_case(key_slice, "scripttype") {
+                    track.metadata.script_type = .Some(owned_slice_str(bytes, vts, vte))
+                } else if ascii_eq_ignore_case(key_slice, "playresx") {
+                    let s: str = owned_slice_str(bytes, vts, vte)
+                    let parsed: Option<u64> = try std.text.parse_u64(s)
+                    if parsed is .Some(v) {
+                        track.metadata.play_res_x = .Some(v)
+                    }
+                } else if ascii_eq_ignore_case(key_slice, "playresy") {
+                    let s: str = owned_slice_str(bytes, vts, vte)
+                    let parsed: Option<u64> = try std.text.parse_u64(s)
+                    if parsed is .Some(v) {
+                        track.metadata.play_res_y = .Some(v)
+                    }
+                } else if ascii_eq_ignore_case(key_slice, "wrapstyle") {
+                    let s: str = owned_slice_str(bytes, vts, vte)
+                    let parsed: Option<i64> = try std.text.parse_i64(s)
+                    if parsed is .Some(v) {
+                        track.metadata.wrap_style = .Some(v)
+                    }
+                } else if ascii_eq_ignore_case(key_slice, "scaledborderandshadow") {
+                    track.metadata.scaled_border_and_shadow = .Some(owned_slice_str(bytes, vts, vte))
+                } else if ks < ke {
+                    track.metadata.extra.push((owned_slice_str(bytes, ks, ke), owned_slice_str(bytes, vts, vte)))
+                }
+            },
+            .Styles => {
+                if ascii_eq_ignore_case(key_slice, "format") {
+                    style_cols = parse_ass_format_cols(bytes, vs, ve)
+                } else if ascii_eq_ignore_case(key_slice, "style") {
+                    let st: AssStyle = parse_ass_style_line(bytes, vs, ve, style_cols, ls.line_no)?
+                    track.styles.push(.Ass(move st))
+                }
+            },
+            .Events => {
+                if ascii_eq_ignore_case(key_slice, "format") {
+                    event_cols = parse_ass_format_cols(bytes, vs, ve)
+                    has_event_format = true
+                } else if ascii_eq_ignore_case(key_slice, "dialogue") || ascii_eq_ignore_case(key_slice, "comment") {
+                    let is_comment: bool = ascii_eq_ignore_case(key_slice, "comment")
+                    let cols_to_use: Vec<str> = if has_event_format && event_cols.len() > 0u64 {
+                        event_cols.clone()
+                    } else {
+                        default_ass_event_cols()
+                    }
+                    let max_splits: u64 = if cols_to_use.len() > 0u64 { cols_to_use.len() - 1u64 } else { 0u64 }
+                    let fields: Vec<(u64, u64)> = split_csv_limited(bytes, vs, ve, max_splits)
+                    if fields.len() < cols_to_use.len() {
+                        fail .InvalidAssLine { line: ls.line_no }
+                    }
+
+                    let layer: i64 = 0i64
+                    let start_opt: Option<Timestamp> = .None
+                    let end_opt: Option<Timestamp> = .None
+                    let style_name: Option<str> = .None
+                    let speaker: Option<str> = .None
+                    let margin_l: i64 = 0i64
+                    let margin_r: i64 = 0i64
+                    let margin_v: i64 = 0i64
+                    let effect: Option<str> = .None
+                    let raw_text: str = ""
+
+                    for ci in 0u64..cols_to_use.len() {
+                        let (fs, fe) = fields[ci]
+                        if cols_to_use.get_view(ci) is .Some(col) {
+                            if col == "layer" {
+                                layer = parse_ass_i64_or(bytes, fs, fe, 0i64)
+                            } else if col == "marked" {
+                                // SSA v4 legacy `Marked=0` field
+                                let (mts, mte) = trim_ht_bounds(bytes, fs, fe)
+                                if mte > mts + 7u64 && ascii_starts_with_ignore_case(bytes[mts..mte], "marked=") {
+                                    layer = parse_ass_i64_or(bytes, mts + 7u64, mte, 0i64)
+                                } else {
+                                    layer = parse_ass_i64_or(bytes, mts, mte, 0i64)
+                                }
+                            } else if col == "start" {
+                                let (sts, ste) = trim_ht_bounds(bytes, fs, fe)
+                                let ts: Timestamp = try {
+                                    parse_ass_timestamp_bytes(bytes[sts..ste])?
+                                } catch {
+                                    _ => fail .InvalidCueTiming { line: ls.line_no },
+                                }
+                                start_opt = .Some(ts)
+                            } else if col == "end" {
+                                let (ets, ete) = trim_ht_bounds(bytes, fs, fe)
+                                let ts: Timestamp = try {
+                                    parse_ass_timestamp_bytes(bytes[ets..ete])?
+                                } catch {
+                                    _ => fail .InvalidCueTiming { line: ls.line_no },
+                                }
+                                end_opt = .Some(ts)
+                            } else if col == "style" {
+                                let (sts, ste) = trim_ht_bounds(bytes, fs, fe)
+                                if sts < ste {
+                                    style_name = .Some(owned_slice_str(bytes, sts, ste))
+                                }
+                            } else if col == "name" || col == "actor" {
+                                let (nts, nte) = trim_ht_bounds(bytes, fs, fe)
+                                if nts < nte {
+                                    speaker = .Some(owned_slice_str(bytes, nts, nte))
+                                }
+                            } else if col == "marginl" {
+                                margin_l = parse_ass_i64_or(bytes, fs, fe, 0i64)
+                            } else if col == "marginr" {
+                                margin_r = parse_ass_i64_or(bytes, fs, fe, 0i64)
+                            } else if col == "marginv" {
+                                margin_v = parse_ass_i64_or(bytes, fs, fe, 0i64)
+                            } else if col == "effect" {
+                                let (efs, efe) = trim_ht_bounds(bytes, fs, fe)
+                                if efs < efe {
+                                    effect = .Some(owned_slice_str(bytes, efs, efe))
+                                }
+                            } else if col == "text" {
+                                // Preserve leading/trailing spaces and all commas inside Text verbatim.
+                                raw_text = owned_slice_str(bytes, fs, fe)
+                            }
+                        }
+                    }
+
+                    let .Some(start_ts) = start_opt else { fail .InvalidCueTiming { line: ls.line_no } }
+                    let .Some(end_ts) = end_opt else { fail .InvalidCueTiming { line: ls.line_no } }
+                    let (spans, settings) = parse_ass_text(raw_text)
+
+                    if is_comment {
+                        track.notes.push(NoteBlock {
+                            text: spans_plain_text(spans),
+                            before_cue: .Some(track.cues.len()),
+                            start: .Some(start_ts),
+                            end: .Some(end_ts),
+                            style_name: move style_name,
+                            speaker: move speaker,
+                        })
+                    } else {
+                        track.cues.push(Cue {
+                            id: .None,
+                            start: start_ts,
+                            end: end_ts,
+                            settings: move settings,
+                            style_name: move style_name,
+                            speaker: move speaker,
+                            layer,
+                            margin_l,
+                            margin_r,
+                            margin_v,
+                            effect: move effect,
+                            spans: move spans,
+                        })
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if !saw_valid_section {
+        fail .InvalidAssSection { line: 1u64 }
+    }
+    track
+}
+
+/// Parse an ASS/SSA v4+ document from raw UTF-8 bytes.
+pub fn parse_ass_bytes(bytes: [u8]) -> SubtitleTrack fails { SubtitleError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let s: str = decode_utf8_bytes(bytes)?
+    parse_ass(s)?
+}
+
+// --- Canonical ASS v4+ Writer ---
+
+priv fn push_ass_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 13u8 {
+            out.push_str("\\N")
+            if i + 1u64 < n && b[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if ch == 10u8 {
+            out.push_str("\\N")
+            i += 1u64
+        } else if ch == 0xC2u8 && i + 1u64 < n && b[i + 1u64] == 0xA0u8 {
+            out.push_str("\\h")
+            i += 2u64
+        } else {
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+}
+
+priv fn push_ass_spans(mut out: std.bytes.Bytes, spans: Vec<TextSpan>) {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .Text(s) => push_ass_escaped_text(mut out, s),
+                .Bold(ch) => {
+                    out.push_str("{\\b1}")
+                    push_ass_spans(mut out, ch)
+                    out.push_str("{\\b0}")
+                },
+                .Italic(ch) => {
+                    out.push_str("{\\i1}")
+                    push_ass_spans(mut out, ch)
+                    out.push_str("{\\i0}")
+                },
+                .Underline(ch) => {
+                    out.push_str("{\\u1}")
+                    push_ass_spans(mut out, ch)
+                    out.push_str("{\\u0}")
+                },
+                .Strike(ch) => {
+                    out.push_str("{\\s1}")
+                    push_ass_spans(mut out, ch)
+                    out.push_str("{\\s0}")
+                },
+                .Class { children, .. } => push_ass_spans(mut out, children),
+                .Voice { children, .. } => push_ass_spans(mut out, children),
+                .Lang { children, .. } => push_ass_spans(mut out, children),
+                .Ruby(ch) => push_ass_spans(mut out, ch),
+                .RubyText(_) => {},
+                .FontColor { children, .. } => push_ass_spans(mut out, children),
+                .InlineTimestamp(_) => {},
+                .AssOverride(raw) => out.push_str(raw),
+            }
+        }
+    }
+}
+
+priv fn spans_have_an_override(spans: Vec<TextSpan>) -> bool {
+    for i in 0u64..spans.len() {
+        if spans.get_view(i) is .Some(sp) {
+            match sp {
+                .AssOverride(raw) => {
+                    if raw.contains("\\an") { return true }
+                },
+                .Bold(ch) => { if spans_have_an_override(ch) { return true } },
+                .Italic(ch) => { if spans_have_an_override(ch) { return true } },
+                .Underline(ch) => { if spans_have_an_override(ch) { return true } },
+                .Strike(ch) => { if spans_have_an_override(ch) { return true } },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Derive an ASS numpad alignment code `1..=9` from WebVTT `CueSettings`, if non-default.
+priv fn cue_settings_to_ass_an(settings: CueSettings) -> Option<u64> {
+    if settings.line.is_none() && settings.align.is_none() {
+        return .None
+    }
+    let row: u64 = if settings.line is .Some(ls) {
+        match ls.value {
+            .Percent(p) => {
+                if p <= 20.0 { 2u64 } else if p <= 70.0 { 1u64 } else { 0u64 }
+            },
+            .Number(n) => {
+                if n >= 0i64 && n <= 3i64 { 2u64 } else { 0u64 }
+            },
+            .Auto => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let col: u64 = if settings.align is .Some(a) {
+        match a {
+            .Left | .Start => 1u64,
+            .Center => 2u64,
+            .Right | .End => 3u64,
+        }
+    } else {
+        2u64
+    }
+    let an: u64 = row * 3u64 + col
+    // Only emit an explicit override if different from standard bottom-center (`\an2`).
+    if an == 2u64 { .None } else { .Some(an) }
+}
+
+priv fn push_ass_field_sanitized(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch == 44u8 || ch == 10u8 || ch == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn push_ass_style_row(mut out: std.bytes.Bytes, st: AssStyle) {
+    out.push_str("Style: ")
+    push_ass_field_sanitized(mut out, if st.name.is_empty() { "Default" } else { st.name })
+    out.push_byte(44u8)
+    push_ass_field_sanitized(mut out, if st.fontname.is_empty() { "Arial" } else { st.fontname })
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.fontsize)
+    out.push_byte(44u8)
+    out.push_str(st.primary_colour.format())
+    out.push_byte(44u8)
+    out.push_str(st.secondary_colour.format())
+    out.push_byte(44u8)
+    out.push_str(st.outline_colour.format())
+    out.push_byte(44u8)
+    out.push_str(st.back_colour.format())
+    out.push_byte(44u8)
+    out.push_str(if st.bold { "-1" } else { "0" })
+    out.push_byte(44u8)
+    out.push_str(if st.italic { "-1" } else { "0" })
+    out.push_byte(44u8)
+    out.push_str(if st.underline { "-1" } else { "0" })
+    out.push_byte(44u8)
+    out.push_str(if st.strikeout { "-1" } else { "0" })
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.scale_x)
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.scale_y)
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.spacing)
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.angle)
+    out.push_byte(44u8)
+    out.push_i64(st.border_style)
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.outline)
+    out.push_byte(44u8)
+    push_clean_f64(mut out, st.shadow)
+    out.push_byte(44u8)
+    out.push_i64(st.alignment)
+    out.push_byte(44u8)
+    out.push_i64(st.margin_l)
+    out.push_byte(44u8)
+    out.push_i64(st.margin_r)
+    out.push_byte(44u8)
+    out.push_i64(st.margin_v)
+    out.push_byte(44u8)
+    out.push_i64(st.encoding)
+    out.push_byte(10u8)
+}
+
+priv fn push_ass_comment_row(mut out: std.bytes.Bytes, note: NoteBlock) {
+    out.push_str("Comment: 0,")
+    push_ass_timestamp(mut out, note.start ?? Timestamp.zero())
+    out.push_byte(44u8)
+    push_ass_timestamp(mut out, note.end ?? Timestamp.zero())
+    out.push_byte(44u8)
+    if note.style_name is .Some(sn) {
+        push_ass_field_sanitized(mut out, sn)
+    } else {
+        out.push_str("Default")
+    }
+    out.push_byte(44u8)
+    if note.speaker is .Some(sp) {
+        push_ass_field_sanitized(mut out, sp)
+    }
+    out.push_str(",0,0,0,,")
+    push_ass_escaped_text(mut out, note.text)
+    out.push_byte(10u8)
+}
+
+/// Format a `SubtitleTrack` as a valid ASS v4+ script (`[Script Info]`, `[V4+ Styles]`, `[Events]`)
+/// compatible with MPV, FFmpeg, and libass.
+pub fn format_ass(track: SubtitleTrack) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    // 1. [Script Info]
+    out.push_str("[Script Info]\n")
+    out.push_str("Title: ")
+    if track.metadata.title is .Some(t) {
+        if !t.is_empty() && !t.contains("\n") && !t.contains("\r") {
+            out.push_str(t)
+        } else {
+            out.push_str("Untitled")
+        }
+    } else {
+        out.push_str("Untitled")
+    }
+    out.push_byte(10u8)
+
+    out.push_str("ScriptType: ")
+    out.push_str(track.metadata.script_type ?? "v4.00+")
+    out.push_byte(10u8)
+
+    out.push_str("PlayResX: ")
+    out.push_u64(track.metadata.play_res_x ?? 1920u64)
+    out.push_byte(10u8)
+
+    out.push_str("PlayResY: ")
+    out.push_u64(track.metadata.play_res_y ?? 1080u64)
+    out.push_byte(10u8)
+
+    out.push_str("WrapStyle: ")
+    out.push_i64(track.metadata.wrap_style ?? 0i64)
+    out.push_byte(10u8)
+
+    out.push_str("ScaledBorderAndShadow: ")
+    out.push_str(track.metadata.scaled_border_and_shadow ?? "yes")
+    out.push_byte(10u8)
+
+    for i in 0u64..track.metadata.extra.len() {
+        if track.metadata.extra.get_view(i) is .Some(pair) {
+            if !pair.0.is_empty() && !pair.0.contains("\n") && !pair.1.contains("\n") {
+                out.push_str(pair.0)
+                out.push_str(": ")
+                out.push_str(pair.1)
+                out.push_byte(10u8)
+            }
+        }
+    }
+
+    // 2. [V4+ Styles]
+    out.push_str("\n[V4+ Styles]\n")
+    out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+    let emitted_style: bool = false
+    for i in 0u64..track.styles.len() {
+        if track.styles.get_view(i) is .Some(sb) {
+            if sb is .Ass(st) {
+                push_ass_style_row(mut out, st)
+                emitted_style = true
+            }
+        }
+    }
+    if !emitted_style {
+        push_ass_style_row(mut out, AssStyle.default_style())
+    }
+
+    // 3. [Events]
+    out.push_str("\n[Events]\n")
+    out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+
+    let cue_count: u64 = track.cues.len()
+    for ci in 0u64..cue_count {
+        for ni in 0u64..track.notes.len() {
+            if track.notes.get_view(ni) is .Some(note) {
+                if note.before_cue is .Some(pos) {
+                    if pos == ci {
+                        push_ass_comment_row(mut out, note)
+                    }
+                }
+            }
+        }
+        if track.cues.get_view(ci) is .Some(cue) {
+            out.push_str("Dialogue: ")
+            out.push_i64(cue.layer)
+            out.push_byte(44u8)
+            push_ass_timestamp(mut out, cue.start)
+            out.push_byte(44u8)
+            push_ass_timestamp(mut out, cue.end)
+            out.push_byte(44u8)
+            if cue.style_name is .Some(sn) {
+                push_ass_field_sanitized(mut out, if sn.is_empty() { "Default" } else { sn })
+            } else {
+                out.push_str("Default")
+            }
+            out.push_byte(44u8)
+            if cue.speaker is .Some(spk) {
+                push_ass_field_sanitized(mut out, spk)
+            }
+            out.push_byte(44u8)
+            out.push_i64(cue.margin_l)
+            out.push_byte(44u8)
+            out.push_i64(cue.margin_r)
+            out.push_byte(44u8)
+            out.push_i64(cue.margin_v)
+            out.push_byte(44u8)
+            if cue.effect is .Some(ef) {
+                push_ass_field_sanitized(mut out, ef)
+            }
+            out.push_byte(44u8)
+
+            // Emit alignment override derived from CueSettings if spans don't already have `\an`.
+            if !spans_have_an_override(cue.spans) {
+                if cue_settings_to_ass_an(cue.settings) is .Some(an) {
+                    out.push_str("{\\an")
+                    out.push_u64(an)
+                    out.push_byte(125u8)
+                }
+            }
+            push_ass_spans(mut out, cue.spans)
+            out.push_byte(10u8)
+        }
+    }
+
+    for ni in 0u64..track.notes.len() {
+        if track.notes.get_view(ni) is .Some(note) {
+            let emit_end: bool = match note.before_cue {
+                .None => true,
+                .Some(pos) => pos >= cue_count,
+            }
+            if emit_end {
+                push_ass_comment_row(mut out, note)
+            }
+        }
+    }
+
+    out.to_str() ?? ""
+}

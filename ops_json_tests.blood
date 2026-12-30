@@ -1,0 +1,295 @@
+/// Tests for format auto-detection, cross-conversion (SRT <-> VTT <-> ASS),
+/// timeline operations (shift, framerate scale, sort, overlaps, merge, split, slice, cue_at),
+/// broadcast QA validator (`validate_track`), and RFC 8259 JSON export validated via `std.json.decode`.
+namespace vtt_srt
+
+test "ops: detect_format and parse_auto across WebVTT, SRT, ASS, and Unknown" {
+    let vtt_src: str = "\u{FEFF}WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"
+    let srt_src: str = "1\n00:00:01,000 --> 00:00:02,000\nHi\n"
+    let ass_src: str = "[Script Info]\nTitle: T\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n"
+
+    assert detect_format(vtt_src) == .WebVtt
+    assert detect_format(srt_src) == .Srt
+    assert detect_format(ass_src) == .Ass
+    assert detect_format("just plain text without subtitles") == .Unknown
+
+    assert parse_auto(vtt_src)?.cues[0u64].plain_text() == "Hi"
+    assert parse_auto(srt_src)?.cues[0u64].plain_text() == "Hi"
+    assert parse_auto(ass_src)?.cues[0u64].plain_text() == "Hi"
+
+    let unk: Result<SubtitleTrack, SubtitleError> = try parse_auto("not subtitles")
+    assert unk == .Err(.UnknownFormat)
+}
+
+test "ops: all 6 cross-conversions (SRT <-> VTT <-> ASS) preserve timings, formatting, speakers, and alignment" {
+    let srt_in: str = "1\n00:00:01,250 --> 00:00:03,750\n<b>Bold</b> and <i>italic</i>\nLine 2\n"
+    let vtt_from_srt: str = srt_to_vtt(srt_in)?
+    assert vtt_from_srt.starts_with("WEBVTT\n")
+    assert vtt_from_srt.contains("00:00:01.250 --> 00:00:03.750")
+    assert vtt_from_srt.contains("<b>Bold</b> and <i>italic</i>\nLine 2")
+
+    let srt_back: str = vtt_to_srt(vtt_from_srt)?
+    assert srt_back.contains("00:00:01,250 --> 00:00:03,750")
+    assert srt_back.contains("<b>Bold</b> and <i>italic</i>\nLine 2")
+
+    let ass_from_srt: str = srt_to_ass(srt_in)?
+    assert ass_from_srt.contains("[V4+ Styles]")
+    assert ass_from_srt.contains("Style: Default,")
+    assert ass_from_srt.contains("Dialogue: 0,0:00:01.25,0:00:03.75,Default,,0,0,0,,{\\b1}Bold{\\b0} and {\\i1}italic{\\i0}\\NLine 2")
+
+    // ASS with speaker + \an8 -> VTT preserves `<v Alice>` and `line:0%,start align:center`
+    let ass_in: str = "[Script Info]\nTitle: Demo\n\n[Events]\n"
+        .concat("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+        .concat("Dialogue: 0,0:00:02.00,0:00:05.50,Default,Alice,0,0,0,,{\\an8}{\\b1}Top line{\\b0}\\NNext\n")
+    let vtt_from_ass: str = ass_to_vtt(ass_in)?
+    assert vtt_from_ass.contains("line:0%,start")
+    assert vtt_from_ass.contains("align:center")
+    assert vtt_from_ass.contains("<v Alice><b>Top line</b>\nNext</v>")
+
+    // VTT -> ASS preserves speaker into ASS Name column and alignment back to `{\an8}`
+    let ass_back: str = vtt_to_ass(vtt_from_ass)?
+    assert ass_back.contains("0:00:02.00,0:00:05.50,Default,Alice,0,0,0,,{\\an8}{\\b1}Top line{\\b0}\\NNext")
+
+    // ASS -> SRT strips ASS override tags cleanly and keeps bold
+    let srt_from_ass: str = ass_to_srt(ass_in)?
+    assert srt_from_ass.contains("00:00:02,000 --> 00:00:05,500")
+    assert srt_from_ass.contains("<b>Top line</b>\nNext")
+
+    // Generic convert()
+    let conv: str = convert(srt_in, .WebVtt)?
+    assert conv == vtt_from_srt
+}
+
+test "ops: shift_times, shift_times_checked, and scale_framerate (23.976 <-> 25.0 PAL speedup)" {
+    let vtt: str = "WEBVTT\n\n00:16:40.000 --> 00:16:45.000\n<00:16:42.000>Exactly 1000s\n"
+    let track: SubtitleTrack = parse_vtt(vtt)?
+    assert track.cues[0u64].start.ms == 1_000_000u64
+
+    // Shift +1500 ms (also shifts inline karaoke timestamp!)
+    let shifted: SubtitleTrack = shift_times(track, 1_500i64)
+    assert shifted.cues[0u64].start.ms == 1_001_500u64
+    assert shifted.cues[0u64].end.ms == 1_006_500u64
+    assert format_vtt(shifted).contains("<00:16:43.500>")
+
+    // Shift negative beyond 0: clamped vs checked
+    let clamped: SubtitleTrack = shift_times(track, -2_000_000i64)
+    assert clamped.cues[0u64].start.ms == 0u64
+    assert clamped.cues[0u64].end.ms == 0u64
+    let chk: Result<SubtitleTrack, SubtitleError> = try shift_times_checked(track, -2_000_000i64)
+    assert chk == .Err(.NegativeTimestamp { cue_index: 0u64 })
+
+    // Framerate scaling: 23.976 fps -> 25.0 fps PAL speedup (1,000,000 ms * 23.976 / 25.0 == 959,040 ms)
+    let pal: SubtitleTrack = scale_framerate(track, 23.976, 25.0)?
+    assert pal.cues[0u64].start.ms == 959_040u64
+    assert pal.cues[0u64].end.ms == 963_835u64
+    // Round-trip back 25.0 -> 23.976
+    let back: SubtitleTrack = scale_framerate(pal, 25.0, 23.976)?
+    assert back.cues[0u64].start.ms == 1_000_000u64
+    assert back.cues[0u64].end.ms == 1_005_000u64
+
+    // Invalid framerates fail cleanly
+    let bad_fps: Result<SubtitleTrack, SubtitleError> = try scale_framerate(track, 0.0, 25.0)
+    assert bad_fps == .Err(.InvalidFramerate)
+}
+
+test "ops: sort_cues (stable), find_overlaps, fix_overlaps, merge_tracks, split_by_time, slice_range, and cue_at" {
+    let t: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    t.cues.push(Cue.new(Timestamp.from_ms(5_000u64), Timestamp.from_ms(8_000u64), "Third"))
+    t.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(3_000u64), "First-A"))
+    t.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(3_000u64), "First-B"))
+    t.cues.push(Cue.new(Timestamp.from_ms(2_500u64), Timestamp.from_ms(6_000u64), "Second"))
+
+    // Stable sort preserves First-A before First-B
+    let sorted: SubtitleTrack = sort_cues(t)
+    assert sorted.cues[0u64].plain_text() == "First-A"
+    assert sorted.cues[1u64].plain_text() == "First-B"
+    assert sorted.cues[2u64].plain_text() == "Second"
+    assert sorted.cues[3u64].plain_text() == "Third"
+
+    // Overlap detection on sorted track: (0,1), (0,2), (1,2), (2,3)
+    let ov: Vec<(u64, u64)> = find_overlaps(sorted)
+    assert ov.len() == 4u64
+    assert ov[0u64] == (0u64, 1u64)
+    assert ov[1u64] == (0u64, 2u64)
+    assert ov[2u64] == (1u64, 2u64)
+    assert ov[3u64] == (2u64, 3u64)
+
+    // fix_overlaps with 50 ms min gap removes all overlaps
+    let fixed: SubtitleTrack = fix_overlaps(t, 50u64)
+    assert find_overlaps(fixed).len() == 0u64
+    // Second ends at 5000 - 50 = 4950 ms before Third starts at 5000 ms
+    assert fixed.cues[2u64].end.ms == 4_950u64
+    assert fixed.cues[3u64].start.ms == 5_000u64
+
+    // cue_at half-open [start, end)
+    let at_2600: Vec<u64> = cue_at(sorted, Timestamp.from_ms(2_600u64))
+    assert at_2600.len() == 3u64
+    assert at_2600[0u64] == 0u64
+    assert at_2600[1u64] == 1u64
+    assert at_2600[2u64] == 2u64
+    // At exact end 8000, Third is no longer active
+    assert cue_at(sorted, Timestamp.from_ms(8_000u64)).len() == 0u64
+
+    // split_by_time clips straddling cue [2500, 6000] at 4000
+    let single: SubtitleTrack = SubtitleTrack.with_format(.Srt)
+    single.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(2_000u64), "Early"))
+    single.cues.push(Cue.new(Timestamp.from_ms(2_500u64), Timestamp.from_ms(6_000u64), "Straddle"))
+    single.cues.push(Cue.new(Timestamp.from_ms(7_000u64), Timestamp.from_ms(9_000u64), "Late"))
+    let (left, right) = split_by_time(single, Timestamp.from_ms(4_000u64))
+    assert left.cues.len() == 2u64
+    assert left.cues[1u64].start.ms == 2_500u64
+    assert left.cues[1u64].end.ms == 4_000u64
+    assert right.cues.len() == 2u64
+    assert right.cues[0u64].start.ms == 4_000u64
+    assert right.cues[0u64].end.ms == 6_000u64
+
+    // merge_tracks combines cleanly
+    let merged: SubtitleTrack = merge_tracks(left, right)
+    assert merged.cues.len() == 4u64
+
+    // slice_range and slice_range_rebased
+    let sliced: SubtitleTrack = slice_range(single, Timestamp.from_ms(3_000u64), Timestamp.from_ms(8_000u64))?
+    assert sliced.cues.len() == 2u64
+    assert sliced.cues[0u64].start.ms == 3_000u64
+    assert sliced.cues[0u64].end.ms == 6_000u64
+    assert sliced.cues[1u64].start.ms == 7_000u64
+    assert sliced.cues[1u64].end.ms == 8_000u64
+
+    let rebased: SubtitleTrack = slice_range_rebased(single, Timestamp.from_ms(3_000u64), Timestamp.from_ms(8_000u64))?
+    assert rebased.cues[0u64].start.ms == 0u64
+    assert rebased.cues[0u64].end.ms == 3_000u64
+    assert rebased.cues[1u64].start.ms == 4_000u64
+    assert rebased.cues[1u64].end.ms == 5_000u64
+
+    let bad_range: Result<SubtitleTrack, SubtitleError> = try slice_range(single, Timestamp.from_ms(5_000u64), Timestamp.from_ms(1_000u64))
+    assert bad_range == .Err(.InvalidTimeRange)
+}
+
+test "ops: validate_track detects invalid timing, short/long duration, CPS > 20, line > 42 Unicode chars, > 2 lines, overlaps & unknown region" {
+    let opts: ValidationOptions = ValidationOptions.default_opts()
+
+    // 1. Clean broadcast cue (20 accented chars over 2 seconds = 10 CPS, 1 line, 2000 ms)
+    let clean: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    clean.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(3_000u64), "Você está muito bem!"))
+    assert validate_track(clean, opts).len() == 0u64
+
+    // 2. Problematic track triggering every warning class
+    let bad: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    // Cue 0: inverted timing + empty text
+    bad.cues.push(Cue.new(Timestamp.from_ms(2_000u64), Timestamp.from_ms(1_000u64), "   "))
+    // Cue 1: too short (200 ms) + reading speed too fast (25 chars / 0.2s = 125 CPS) + unknown region
+    let c1: Cue = Cue.new(Timestamp.from_ms(3_000u64), Timestamp.from_ms(3_200u64), "Texto extremamente rápido")
+    c1.settings.r#region = .Some("missing-region")
+    bad.cues.push(move c1)
+    // Cue 2: too long (9000 ms) + > 42 chars on line 0 + 3 lines + overlaps Cue 1!
+    bad.cues.push(Cue.new(
+        Timestamp.from_ms(3_100u64),
+        Timestamp.from_ms(12_100u64),
+        "Esta linha tem certamente mais de quarenta e dois caracteres visíveis\nLinha 2\nLinha 3"
+    ))
+
+    let ws: Vec<ValidationWarning> = validate_track(bad, opts)
+    let saw_invalid: bool = false
+    let saw_empty: bool = false
+    let saw_short: bool = false
+    let saw_long: bool = false
+    let saw_cps: bool = false
+    let saw_line: bool = false
+    let saw_lines: bool = false
+    let saw_overlap: bool = false
+    let saw_region: bool = false
+
+    for i in 0u64..ws.len() {
+        if ws.get_view(i) is .Some(w) {
+            match w {
+                .InvalidTiming { .. } => saw_invalid = true,
+                .EmptyText { .. } => saw_empty = true,
+                .TooShort { .. } => saw_short = true,
+                .TooLong { .. } => saw_long = true,
+                .ReadingSpeedTooFast { .. } => saw_cps = true,
+                .LineTooLong { .. } => saw_line = true,
+                .TooManyLines { .. } => saw_lines = true,
+                .Overlap { .. } => saw_overlap = true,
+                .UnknownRegion { .. } => saw_region = true,
+            }
+        }
+    }
+    assert saw_invalid
+    assert saw_empty
+    assert saw_short
+    assert saw_long
+    assert saw_cps
+    assert saw_line
+    assert saw_lines
+    assert saw_overlap
+    assert saw_region
+}
+
+test "ops: to_json produces valid RFC 8259 JSON decoded by std.json.decode" {
+    let vtt: str = "WEBVTT Title\n\nREGION\nid:r1\nwidth:50%\nlines:2\n\nSTYLE\n::cue { color: white; }\n\nNOTE Hello\n\nc1\n00:00:01.250 --> 00:00:03.500 align:center region:r1\n<v Ana><b>Oi</b> <00:00:02.000>mundo</v>\n"
+    let track: SubtitleTrack = parse_vtt_strict(vtt)?
+    let json_str: str = to_json(track)
+
+    let val: std.json.Value = std.json.decode<std.json.Value>(json_str)?
+    assert val.is_object()
+    if val.get_view("format") is .Some(fv) {
+        assert fv.as_str() == .Some("webvtt")
+    } else {
+        assert false
+    }
+    if val.get_view("cues") is .Some(cv) {
+        assert cv.len() == 1u64
+        if cv.at_view(0u64) is .Some(c0) {
+            if c0.get_view("start_ms") is .Some(sm) { assert sm.as_u64() == .Some(1_250u64) } else { assert false }
+            if c0.get_view("end_ms") is .Some(em) { assert em.as_u64() == .Some(3_500u64) } else { assert false }
+            if c0.get_view("speaker") is .Some(sp) { assert sp.as_str() == .Some("Ana") } else { assert false }
+            if c0.get_view("plain_text") is .Some(pt) { assert pt.as_str() == .Some("Oi mundo") } else { assert false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "ops: unsorted find_overlaps, Unicode scalar 42-char boundary, merge deduplication, and SubtitleError.format" {
+    // Unsorted cues: index 0=[5000,7000), index 1=[1000,2000), index 2=[2000,6000) -> only (0,2) overlaps!
+    let t: SubtitleTrack = SubtitleTrack.with_format(.Srt)
+    t.cues.push(Cue.new(Timestamp.from_ms(5_000u64), Timestamp.from_ms(7_000u64), "C0"))
+    t.cues.push(Cue.new(Timestamp.from_ms(1_000u64), Timestamp.from_ms(2_000u64), "C1"))
+    t.cues.push(Cue.new(Timestamp.from_ms(2_000u64), Timestamp.from_ms(6_000u64), "C2"))
+    let ov: Vec<(u64, u64)> = find_overlaps(t)
+    assert ov.len() == 1u64
+    assert ov[0u64] == (0u64, 2u64)
+
+    // Unicode scalar count: exactly 42 accented chars (>42 UTF-8 bytes!) must NOT warn LineTooLong
+    let u42: str = "áéíóúáéíóúáéíóúáéíóúáéíóúáéíóúáéíóúáéíóú12"
+    let u43: str = "áéíóúáéíóúáéíóúáéíóúáéíóúáéíóúáéíóúáéíóú123"
+    let ut: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    ut.cues.push(Cue.new(Timestamp.from_ms(0u64), Timestamp.from_ms(4_000u64), u42))
+    assert validate_track(ut, ValidationOptions.default_opts()).len() == 0u64
+    ut.cues.push(Cue.new(Timestamp.from_ms(5_000u64), Timestamp.from_ms(9_000u64), u43))
+    let uws: Vec<ValidationWarning> = validate_track(ut, ValidationOptions.default_opts())
+    assert uws.len() == 1u64
+    assert uws[0u64] == .LineTooLong { cue_index: 1u64, line_index: 0u64, chars: 43u64, max_chars: 42u64 }
+
+    // merge_tracks deduplicates identical styles and region IDs
+    let a: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    a.styles.push(.VttCss("::cue { color: white; }"))
+    a.regions.push(RegionBlock.new("top"))
+    let b: SubtitleTrack = SubtitleTrack.with_format(.WebVtt)
+    b.styles.push(.VttCss("::cue { color: white; }"))
+    b.regions.push(RegionBlock.new("top"))
+    b.regions.push(RegionBlock.new("bottom"))
+    let m: SubtitleTrack = merge_tracks(a, b)
+    assert m.styles.len() == 1u64
+    assert m.regions.len() == 2u64
+
+    // Human-readable error formatting
+    assert SubtitleError.Empty.format() == "subtitle input is empty"
+    assert (SubtitleError.InvalidTimestamp { at: 12u64 }).format().contains("12")
+    assert SubtitleError.UnknownFormat.format().contains("WebVTT")
+    assert SubtitleError.InvalidFramerate.format().contains("positive")
+    assert SubtitleError.InvalidTimeRange.format().contains("slice")
+    assert SubtitleError.Overflow.format().contains("overflow")
+}
