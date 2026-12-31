@@ -2,6 +2,17 @@
 
 All notable changes to `vtt_srt` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Single-pass SIMD SubRip (`.srt`) strict parser (`srt.blood`):**
+  - Replaced full-document `split_lines_spans` (`Vec<LineSpan>` allocation) with a single-pass SIMD `std.bytes.find_byte` line scanner supporting LF, CRLF, CR, and UTF-8 BOM.
+  - Added document-level `\r` and markup (`<`, `{`) pre-checks so LF-only plain-text cues slice `src` directly (zero intermediate `Bytes`, zero UTF-8 re-validation, zero markup stack frames) and CRLF multi-line plain cues assemble directly into pre-sized `std.text.with_capacity` strings.
+  - Added inline 29-byte `HH:MM:SS,mmm --> HH:MM:SS,mmm` fast path with single-bounds-check, zero-division timestamp parsing (`parse_srt_ts_strict_fast` in `timestamp.blood`) and inline SSO cue IDs.
+- **Fast-path `plain_text()` & SIMD helpers (`model.blood`):**
+  - Fast-pathed single-`.Text` span extraction in `spans_plain_text` (`Cue.plain_text`) to return `s.clone()` directly without allocating `Bytes` or re-validating UTF-8, and switched multi-span fallback to zero-copy `Bytes.into_str`.
+  - Upgraded `find_arrow_in` to SIMD `std.bytes.find_byte` and `owned_slice_str` to SSO `to_str_ascii` / direct `from_utf8_slice`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

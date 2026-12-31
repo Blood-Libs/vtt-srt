@@ -551,9 +551,18 @@ pub fn push_spans_plain_text(mut out: std.bytes.Bytes, spans: Vec<TextSpan>) {
 
 /// Extract plain unstyled text from `spans`.
 pub fn spans_plain_text(spans: Vec<TextSpan>) -> str {
+    let n: u64 = spans.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 {
+        if spans.get_view(0u64) is .Some(.Text(s)) {
+            return s.clone()
+        }
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     push_spans_plain_text(mut out, spans)
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// A single timed subtitle cue in the unified model.
@@ -830,13 +839,16 @@ priv fn is_blank_range(bytes: [u8], start: u64, end: u64) -> bool {
 }
 
 /// Find the first index of ASCII `-->` within `bytes[start..end]`, or `.None`.
+@inline
 priv fn find_arrow_in(bytes: [u8], start: u64, end: u64) -> Option<u64> {
     if end < start + 3u64 { return .None }
     let limit: u64 = end - 2u64
-    for i in start..limit {
-        if bytes[i] == 45u8 && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 62u8 {
+    let i: u64 = std.bytes.find_byte(bytes, start, limit, 45u8)
+    while i < limit {
+        if bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 62u8 {
             return .Some(i)
         }
+        i = std.bytes.find_byte(bytes, i + 1u64, limit, 45u8)
     }
     .None
 }
@@ -844,9 +856,13 @@ priv fn find_arrow_in(bytes: [u8], start: u64, end: u64) -> Option<u64> {
 /// Copy valid UTF-8 subslice `bytes[start..end]` into an owned `str`.
 priv fn owned_slice_str(bytes: [u8], start: u64, end: u64) -> str {
     if start >= end { return "" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
-    out.push_bytes(bytes[start..end])
-    out.to_str() ?? ""
+    let sub: [u8] = bytes[start..end]
+    if sub.len() <= 64u64 {
+        if (try std.bytes.to_str_ascii(sub)) is .Ok(s) {
+            return s
+        }
+    }
+    std.text.from_utf8_slice(sub) ?? ""
 }
 
 /// Format an `f64` cleanly without trailing `.0` for exact integers (e.g. `50.0` -> `"50"`, `50.5` -> `"50.5"`).

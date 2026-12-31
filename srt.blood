@@ -230,6 +230,15 @@ priv fn srt_close_matching_tag(
 pub fn parse_srt_cue_text(payload: str) -> Vec<TextSpan> {
     let bytes: [u8] = payload
     let n: u64 = bytes.len()
+    if n == 0u64 {
+        return Vec.new<TextSpan>()
+    }
+    // Fast path: no `<` or `{` markup present -> single `.Text` span with zero intermediate buffers.
+    if std.bytes.find_byte(bytes, 0u64, n, 60u8) == n && std.bytes.find_byte(bytes, 0u64, n, 123u8) == n {
+        let root: Vec<TextSpan> = Vec.with_capacity<TextSpan>(1u64)
+        root.push(.Text(payload.clone()))
+        return root
+    }
     let root: Vec<TextSpan> = Vec.new<TextSpan>()
     let frames: Vec<SrtOpenFrame> = Vec.new<SrtOpenFrame>()
     let text_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
@@ -397,10 +406,14 @@ pub fn parse_srt_cue_text(payload: str) -> Vec<TextSpan> {
 
 // --- SubRip Timing Line & Block Helpers ---
 
+@inline(always)
+@overflow(wrap)
 priv fn is_ascii_digits_range(bytes: [u8], start: u64, end: u64) -> bool {
     if start >= end { return false }
-    for i in start..end {
-        if !is_ascii_digit(bytes[i]) { return false }
+    let i: u64 = start
+    while i < end {
+        if bytes[i] - 48u8 > 9u8 { return false }
+        i += 1u64
     }
     true
 }
@@ -462,8 +475,233 @@ priv fn looks_like_srt_cue_start(bytes: [u8], lines: Vec<LineSpan>, idx: u64) ->
     false
 }
 
+/// Advance to the next line span `(start, end, line_no)` using SIMD `find_byte` without allocating `Vec<LineSpan>`.
+@inline(always)
+@overflow(wrap)
+priv fn next_line_span_fast(bytes: [u8], n: u64, has_cr: bool, mut pos: u64, mut line_no: u64) -> (u64, u64, u64) {
+    let ls: u64 = pos
+    let ln: u64 = line_no
+    line_no = ln + 1u64
+    let lf: u64 = std.bytes.find_byte(bytes, pos, n, 10u8)
+    if !has_cr {
+        pos = if lf < n { lf + 1u64 } else { n }
+        return (ls, lf, ln)
+    }
+    let cr: u64 = std.bytes.find_byte(bytes, pos, lf, 13u8)
+    if cr < lf {
+        if cr + 1u64 == lf {
+            pos = lf + 1u64
+        } else {
+            pos = cr + 1u64
+        }
+        return (ls, cr, ln)
+    }
+    pos = if lf < n { lf + 1u64 } else { n }
+    (ls, lf, ln)
+}
+
+/// Fast single-pass strict SubRip (`.srt`) parser.
+/// Avoids allocating `Vec<LineSpan>`, skips UTF-8 re-validation by slicing `src` directly,
+/// parses standard `HH:MM:SS,mmm --> HH:MM:SS,mmm` lines inline with zero divisions,
+/// and bypasses the markup parser when `<` and `{` are absent from cue payloads.
+@overflow(wrap)
+priv fn parse_srt_strict_fast(src: str) -> SubtitleTrack fails { SubtitleError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    let pos: u64 = strip_utf8_bom_offset(bytes)
+    let has_cr: bool = std.bytes.find_byte(bytes, pos, n, 13u8) < n
+    let doc_has_markup: bool = std.bytes.find_byte(bytes, pos, n, 60u8) < n
+        || std.bytes.find_byte(bytes, pos, n, 123u8) < n
+    let line_no: u64 = 1u64
+
+    let track: SubtitleTrack = SubtitleTrack {
+        cues: Vec.with_capacity<Cue>((n >> 6u64) + 8u64),
+        styles: Vec.new<StyleBlock>(),
+        regions: Vec.new<RegionBlock>(),
+        notes: Vec.new<NoteBlock>(),
+        metadata: TrackMetadata.new(.Srt),
+    }
+
+    let found_any: bool = false
+
+    while pos < n {
+        // Skip blank lines
+        let (l0s, l0e, l0no) = next_line_span_fast(bytes, n, has_cr, mut pos, mut line_no)
+        if l0s == l0e || ((bytes[l0s] == 32u8 || bytes[l0s] == 9u8) && is_blank_range(bytes, l0s, l0e)) {
+            continue
+        }
+
+        // Strict cue sequence index line (digits only after trimming horizontal whitespace)
+        let t0s: u64 = l0s
+        let t0e: u64 = l0e
+        if bytes[t0s] == 32u8 || bytes[t0s] == 9u8 || bytes[t0e - 1u64] == 32u8 || bytes[t0e - 1u64] == 9u8 {
+            let (ts, te) = trim_ht_bounds(bytes, l0s, l0e)
+            t0s = ts
+            t0e = te
+        }
+        if !is_ascii_digits_range(bytes, t0s, t0e) {
+            fail .InvalidSrtIndex { line: l0no }
+        }
+        if pos >= n {
+            fail .InvalidSrtBlock { line: l0no }
+        }
+
+        // Timing line
+        let (tls, tle, tlno) = next_line_span_fast(bytes, n, has_cr, mut pos, mut line_no)
+        let start_ts: Timestamp = Timestamp { ms: 0u64 }
+        let end_ts: Timestamp = Timestamp { ms: 0u64 }
+        let coords: Option<SrtCoords> = .None
+        let fast_timing_ok: bool = false
+
+        // Standard 29-byte `HH:MM:SS,mmm --> HH:MM:SS,mmm` fast path (0 divisions, 0 arrow scans)
+        if tle - tls == 29u64
+            && bytes[tls + 12u64] == 32u8
+            && bytes[tls + 13u64] == 45u8
+            && bytes[tls + 14u64] == 45u8
+            && bytes[tls + 15u64] == 62u8
+            && bytes[tls + 16u64] == 32u8
+        {
+            if parse_srt_ts_strict_fast(bytes, tls) is .Some((st, _)) {
+                if parse_srt_ts_strict_fast(bytes, tls + 17u64) is .Some((et, _)) {
+                    if et.ms >= st.ms {
+                        start_ts = st
+                        end_ts = et
+                        fast_timing_ok = true
+                    }
+                }
+            }
+        }
+        if !fast_timing_ok {
+            if find_arrow_in(bytes, tls, tle).is_none() {
+                fail .InvalidSrtBlock { line: l0no }
+            }
+            let (st, et, co) = parse_srt_timing_line(bytes, LineSpan { start: tls, end: tle, line_no: tlno }, true)?
+            start_ts = st
+            end_ts = et
+            coords = co
+        }
+
+        found_any = true
+        // Cue ID is already valid UTF-8 digits in `src` -> inline SSO clone (0 UTF-8 re-check, 0 heap allocs <= 23B)
+        let cue_id: Option<str> = .Some(src[t0s..t0e].clone())
+
+        // Collect payload lines up to next blank line or EOF
+        let spans: Vec<TextSpan> = Vec.new<TextSpan>()
+        if !has_cr {
+            let body_start: u64 = pos
+            let body_end: u64 = pos
+            let has_body: bool = false
+            while pos < n {
+                let (ps, pe, _) = next_line_span_fast(bytes, n, false, mut pos, mut line_no)
+                if ps == pe || ((bytes[ps] == 32u8 || bytes[ps] == 9u8) && is_blank_range(bytes, ps, pe)) {
+                    break
+                }
+                if !has_body {
+                    body_start = ps
+                    has_body = true
+                }
+                body_end = pe
+            }
+            if has_body {
+                let has_markup: bool = doc_has_markup
+                    && (std.bytes.find_byte(bytes, body_start, body_end, 60u8) < body_end
+                        || std.bytes.find_byte(bytes, body_start, body_end, 123u8) < body_end)
+                if !has_markup {
+                    spans = Vec.with_capacity<TextSpan>(1u64)
+                    spans.push(.Text(src[body_start..body_end].clone()))
+                } else {
+                    spans = parse_srt_cue_text(src[body_start..body_end].clone())
+                }
+            }
+        } else {
+            let line_count: u64 = 0u64
+            let first_s: u64 = 0u64
+            let first_e: u64 = 0u64
+            let body_str: str = ""
+            let saw_markup: bool = false
+            while pos < n {
+                let (ps, pe, _) = next_line_span_fast(bytes, n, true, mut pos, mut line_no)
+                if ps == pe || ((bytes[ps] == 32u8 || bytes[ps] == 9u8) && is_blank_range(bytes, ps, pe)) {
+                    break
+                }
+                if doc_has_markup && !saw_markup {
+                    if std.bytes.find_byte(bytes, ps, pe, 60u8) < pe
+                        || std.bytes.find_byte(bytes, ps, pe, 123u8) < pe
+                    {
+                        saw_markup = true
+                    }
+                }
+                if line_count == 0u64 {
+                    first_s = ps
+                    first_e = pe
+                } else if line_count == 1u64 {
+                    body_str = std.text.with_capacity((first_e - first_s) + (pe - ps) + 32u64)
+                    body_str.push(src[first_s..first_e])
+                    body_str.push("\n")
+                    body_str.push(src[ps..pe])
+                } else {
+                    body_str.push("\n")
+                    body_str.push(src[ps..pe])
+                }
+                line_count += 1u64
+            }
+            if line_count == 1u64 {
+                if !saw_markup {
+                    spans = Vec.with_capacity<TextSpan>(1u64)
+                    spans.push(.Text(src[first_s..first_e].clone()))
+                } else {
+                    spans = parse_srt_cue_text(src[first_s..first_e].clone())
+                }
+            } else if line_count > 1u64 {
+                if !saw_markup {
+                    spans = Vec.with_capacity<TextSpan>(1u64)
+                    spans.push(.Text(move body_str))
+                } else {
+                    spans = parse_srt_cue_text(body_str)
+                }
+            }
+        }
+
+        let settings: CueSettings = CueSettings {
+            vertical: .None,
+            line: .None,
+            position: .None,
+            size: .None,
+            align: .None,
+            r#region: .None,
+            srt_coords: coords,
+        }
+
+        track.cues.push(Cue {
+            id: move cue_id,
+            start: start_ts,
+            end: end_ts,
+            settings: move settings,
+            style_name: .None,
+            speaker: .None,
+            layer: 0i64,
+            margin_l: 0i64,
+            margin_r: 0i64,
+            margin_v: 0i64,
+            effect: .None,
+            spans: move spans,
+        })
+    }
+
+    if !found_any {
+        fail .InvalidSrtBlock { line: 1u64 }
+    }
+    track
+}
+
 /// Parse a SubRip (`.srt`) document from UTF-8 `src` with explicit `SrtParseOptions`.
 pub fn parse_srt_with(src: str, opts: SrtParseOptions) -> SubtitleTrack fails { SubtitleError } {
+    if opts.strict {
+        return parse_srt_strict_fast(src)?
+    }
     let bytes: [u8] = src
     if bytes.len() == 0u64 {
         fail .Empty
