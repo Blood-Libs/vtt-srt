@@ -1,5 +1,9 @@
 # `vtt_srt`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/vtt-srt@v0.2.0 --name vtt_srt` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` subtitle engine, cross-converter, broadcast QA validator, and timeline manipulation library for **W3C WebVTT (`.vtt`)**, **SubRip (`.srt`)**, and **SubStation Alpha (`.ass` / `.ssa` v4+)**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only, including `std.json.Writer` for RFC 8259 JSON export).
@@ -11,7 +15,7 @@ Pure Blood `v0.0.26` subtitle engine, cross-converter, broadcast QA validator, a
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/vtt-srt@v0.1.0
+blood pkg add github:Blood-Libs/vtt-srt@v0.2.0
 ```
 
 ## Quick Examples
@@ -97,6 +101,27 @@ let json: str = vtt_srt.to_json(clean)
 - ASS `[Fonts]` and `[Graphics]` binary/uuencoded attachment sections are skipped rather than decoded into font blobs.
 - Complex ASS vector drawing commands (`\p1`..`\p0`) and animated transforms (`\t(...)`) are preserved verbatim as `TextSpan.AssOverride` blocks rather than rasterized or translated into WebVTT CSS.
 - WebVTT `Cue.plain_text()` omits ruby phonetic annotations (`<rt>`) so base captions read cleanly; `<rt>` nodes remain intact in `Cue.spans`, `format_vtt`, and `to_json`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `srtparse` 0.3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4962259023294470037`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 86-vtt-srt Benchmark Workload (SubRip `.srt` Subtitle Parse & Cue Timeline Extraction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.236 ms/call | 0.435 ms/call | **Blood 1.84× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1888 KiB | 2204 KiB | -14% |
+| **Native ELF binary** (stripped release) | 184.9 KiB | 311.3 KiB | -41% |
+| **Release build time** (cold) | 2.9s | 2.7s | 0.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.347 ms/call | 0.654 ms/call | **Blood 1.88× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 69.2 KiB / **22.7 KiB** | 40.9 KiB / 17.4 KiB | +30% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 41.2 KiB / **18.3 KiB** | 34.8 KiB / 16.4 KiB | +12% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.35s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.84× faster natively** (`0.236 ms` vs `0.435 ms`) and **Blood is 1.88× faster in WASM32** (+12% `Oz` gz), with `0 unsafe`, `caps: []`, -41% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Notices
 
