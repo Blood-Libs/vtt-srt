@@ -1,0 +1,28 @@
+# vtt-srt (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) W3C WebVTT, SubRip (.srt), and ASS/SSA subtitle parser, validator, time-shifter, and cross-converter
+
+- Version: v0.2.0
+- Package name: vtt_srt
+- Install: `blood pkg add github:Blood-Libs/vtt-srt@v0.2.0 --name vtt_srt`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/vtt-srt
+- Docs: https://blood-libs.github.io/vtt-srt/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.236 ms vs Rust 0.435 ms (1.84x Rust/Blood)
+- WASM32: Blood 0.347 ms vs Rust 0.654 ms
+- Native ELF: Blood 184.9 KiB vs Rust 311.3 KiB (-41%)
+- Peak RSS: Blood 1888 KiB vs Rust 2204 KiB (-14%)
+
+## Modules (7 source files, 6968 LOC, 65 pub fn)
+- `ass.blood` (1074 LOC, 4 pub fn, 0 pub types)
+- `error.blood` (62 LOC, 0 pub fn, 1 pub types)
+- `model.blood` (958 LOC, 2 pub fn, 21 pub types)
+- `ops.blood` (957 LOC, 24 pub fn, 2 pub types)
+- `srt.blood` (959 LOC, 8 pub fn, 2 pub types)
+- `timestamp.blood` (589 LOC, 20 pub fn, 1 pub types)
+- `vtt.blood` (1304 LOC, 7 pub fn, 1 pub types)
