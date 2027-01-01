@@ -26,3 +26,6 @@
 - `srt.blood` (959 LOC, 8 pub fn, 2 pub types)
 - `timestamp.blood` (589 LOC, 20 pub fn, 1 pub types)
 - `vtt.blood` (1304 LOC, 7 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
